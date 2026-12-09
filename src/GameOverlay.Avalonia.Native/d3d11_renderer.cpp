@@ -295,23 +295,55 @@ bool D3D11Renderer::OpenSharedTexture(SharedState* state) {
         return true;
     }
 
+    // A handle that failed is retried only every so often rather than every
+    // frame. Not never: handle values are reused, so a republished texture can
+    // arrive under the same value.
+    if (handle == failedHandle_ && ++failedRetryCountdown_ < 30) return false;
+    failedRetryCountdown_ = 0;
+
     ReleaseSharedTexture();
 
+    // The host publishes an NT handle, or - once we have asked for it - a legacy
+    // (GetSharedHandle) one. Each open call accepts only its own kind.
     ID3D11Texture2D* tex = nullptr;
     HRESULT hr = device1_->OpenSharedResource1(reinterpret_cast<HANDLE>(handle), IID_PPV_ARGS(&tex));
     if (FAILED(hr) || !tex) {
-        // Almost always either a duplicated-handle problem or the host having
-        // created its device on a different adapter than ours.
-        OVERLAY_LOG_ONCE("OpenSharedResource1(0x%llX) failed: 0x%08lX",
-                         static_cast<unsigned long long>(handle), static_cast<unsigned long>(hr));
-        return false;
+        const HRESULT legacyHr = device_->OpenSharedResource(reinterpret_cast<HANDLE>(handle),
+                                                            IID_PPV_ARGS(&tex));
+        if (FAILED(legacyHr) || !tex) {
+            const bool newFailure = handle != failedHandle_;
+            failedHandle_ = handle;
+            DWORD handleFlags = 0;
+            const BOOL handleValid = GetHandleInformation(reinterpret_cast<HANDLE>(handle), &handleFlags);
+            if (newFailure) OVERLAY_LOG("opening shared texture 0x%llX failed: NT 0x%08lX, legacy 0x%08lX "
+                        "(handle valid=%d, device FL 0x%X, creation flags 0x%X, texture %ux%u)",
+                        static_cast<unsigned long long>(handle), static_cast<unsigned long>(hr),
+                        static_cast<unsigned long>(legacyHr), handleValid,
+                        static_cast<unsigned>(device_->GetFeatureLevel()),
+                        device_->GetCreationFlags(), width, height);
+
+            // Some devices refuse the NT-handle texture but open a legacy one
+            // (Battlefield: Bad Company 2's DX11 mode). Ask the host for that.
+            if (!state->legacyTextureRequested) {
+                InterlockedExchange(reinterpret_cast<volatile LONG*>(&state->legacyTextureRequested), 1);
+                OVERLAY_LOG("asked the host for a legacy shared texture");
+            }
+            return false;
+        }
     }
 
-    hr = tex->QueryInterface(IID_PPV_ARGS(&sharedMutex_));
-    if (FAILED(hr)) {
-        OVERLAY_LOG_ONCE("shared texture has no IDXGIKeyedMutex: 0x%08lX", static_cast<unsigned long>(hr));
-        tex->Release();
-        return false;
+    // No keyed mutex means the legacy texture we asked for: take turns with the
+    // host by frame number instead (see legacyConsumedFrame in shared_state.h).
+    frameHandshake_ = FAILED(tex->QueryInterface(IID_PPV_ARGS(&sharedMutex_)));
+    if (frameHandshake_ && !copyDone_) {
+        D3D11_QUERY_DESC qd{};
+        qd.Query = D3D11_QUERY_EVENT;
+        hr = device_->CreateQuery(&qd, &copyDone_);
+        if (FAILED(hr)) {
+            OVERLAY_LOG_ONCE("CreateQuery(EVENT) failed: 0x%08lX", static_cast<unsigned long>(hr));
+            tex->Release();
+            return false;
+        }
     }
     sharedTex_ = tex;
 
@@ -355,8 +387,39 @@ bool D3D11Renderer::OpenSharedTexture(SharedState* state) {
     openedTexWidth_ = width;
     openedTexHeight_ = height;
     privateTexHasContent_ = false;
-    OVERLAY_LOG("opened shared texture %ux%u fmt=%d", desc.Width, desc.Height, static_cast<int>(desc.Format));
+    OVERLAY_LOG("opened shared texture %ux%u fmt=%d%s", desc.Width, desc.Height,
+                static_cast<int>(desc.Format), frameHandshake_ ? " (legacy, frame handshake)" : "");
     return true;
+}
+
+void D3D11Renderer::ServiceFrameHandshake(SharedState* state, bool visible) {
+    // Same protocol as the D3D10 renderer: report a finished copy, then take
+    // the next frame. Nothing here waits.
+    if (copyInFlight_ != 0) {
+        if (context_->GetData(copyDone_, nullptr, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK) {
+            InterlockedIncrement(reinterpret_cast<volatile LONG*>(&state->mutexTimeoutCount));
+            return;
+        }
+        InterlockedExchange(reinterpret_cast<volatile LONG*>(&state->legacyConsumedFrame),
+                            static_cast<LONG>(copyInFlight_));
+        copyInFlight_ = 0;
+    }
+
+    const uint32_t produced = static_cast<uint32_t>(state->produceFenceValue);
+    if (produced == 0 || produced == lastTakenFrame_) return;
+    lastTakenFrame_ = produced;
+
+    if (!visible) {
+        InterlockedExchange(reinterpret_cast<volatile LONG*>(&state->legacyConsumedFrame),
+                            static_cast<LONG>(produced));
+        return;
+    }
+
+    context_->CopyResource(privateTex_, sharedTex_);
+    context_->End(copyDone_);
+    copyInFlight_ = produced;
+    privateTexHasContent_ = true;
+    return;
 }
 
 bool D3D11Renderer::EnsureRenderTarget(IDXGISwapChain* swapChain) {
@@ -396,12 +459,15 @@ bool D3D11Renderer::EnsureRenderTarget(IDXGISwapChain* swapChain) {
 void D3D11Renderer::Render(IDXGISwapChain* swapChain, SharedState* state) {
     if (!OpenSharedTexture(state)) return;
 
-    // Service the keyed mutex even while hidden. The host acquires at key 0 and
-    // we release back to key 0, so if we stopped consuming, the host's producer
-    // would never be able to acquire again and would wedge permanently.
+    // Service the handshake even while hidden. The host acquires at key 0 and
+    // we release back to key 0 (or, on a legacy texture, waits for the frame to
+    // be reported), so if we stopped consuming, the host's producer would wedge
+    // permanently.
     const bool visible = state->visible != 0;
-    HRESULT hr = sharedMutex_->AcquireSync(1, 0);   // zero timeout: never block the game
-    if (hr == S_OK || hr == static_cast<HRESULT>(WAIT_ABANDONED)) {
+    if (frameHandshake_) {
+        ServiceFrameHandshake(state, visible);
+    } else if (HRESULT hr = sharedMutex_->AcquireSync(1, 0);   // zero timeout: never block the game
+               hr == S_OK || hr == static_cast<HRESULT>(WAIT_ABANDONED)) {
         // WAIT_ABANDONED means the host died holding the mutex. We now own it,
         // so releasing is mandatory - bailing out here would strand the mutex
         // and permanently wedge the overlay. The texture may be half-written,
@@ -474,6 +540,7 @@ void D3D11Renderer::ReleaseSharedTexture() {
     SafeRelease(privateTex_);
     SafeRelease(sharedMutex_);
     SafeRelease(sharedTex_);
+    frameHandshake_ = false;
     openedHandle_ = 0;
     openedTexWidth_ = 0;
     openedTexHeight_ = 0;
@@ -490,6 +557,9 @@ void D3D11Renderer::Shutdown() {
     SafeRelease(sampler_);
     SafeRelease(ps_);
     SafeRelease(vs_);
+    SafeRelease(copyDone_);
+    copyInFlight_ = 0;
+    lastTakenFrame_ = 0;
     SafeRelease(context_);
     SafeRelease(device1_);
     SafeRelease(device_);

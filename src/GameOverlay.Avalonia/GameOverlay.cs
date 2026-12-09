@@ -67,12 +67,18 @@ public sealed class GameOverlay : IDisposable
 
     // --- factories -----------------------------------------------------------
 
-    /// <summary>Attaches the overlay to an already-running game by process id.</summary>
-    public static GameOverlay AttachToProcess(int processId, GameOverlayOptions? options = null)
+    /// <summary>
+    /// Attaches the overlay to an already-running game by process id. When the game
+    /// was created suspended, pass <paramref name="afterInject"/>: it runs the instant
+    /// the payload is injected (before the caller resumes the process), so the D3D8/D3D9
+    /// CreateDevice hook is armed before the game creates its device.
+    /// </summary>
+    public static GameOverlay AttachToProcess(int processId, GameOverlayOptions? options = null,
+                                              Action? afterInject = null)
     {
         options ??= new GameOverlayOptions();
         var game = PlatformServices.OpenProcess(processId, options.DiagnosticLog);
-        return new GameOverlay(game, options, afterInject: null);
+        return new GameOverlay(game, options, afterInject);
     }
 
     /// <summary>

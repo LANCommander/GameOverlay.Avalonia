@@ -241,6 +241,55 @@ VkResult VKAPI_CALL QueuePresentHook(VkQueue queue, const VkPresentInfoKHR* info
     return g_originalQueuePresent(queue, info);
 }
 
+// --- vkGet*ProcAddr ---------------------------------------------------------
+//
+// The exports above only catch calls that go through vulkan-1.dll's own
+// trampolines. Many engines (LWJGL/Minecraft, volk, most of id Tech) instead
+// load every device function through vkGetDeviceProcAddr, which hands back the
+// driver's entry point directly - a vkQueuePresentKHR we never see. So the
+// lookups are hooked too, and answer with our detours for the functions we
+// intercept. The detours call the loader's trampolines, which dispatch to the
+// right driver for any device, so this is safe for every device and instance.
+
+PFN_vkGetDeviceProcAddr   g_originalGetDeviceProcAddr = nullptr;
+PFN_vkGetInstanceProcAddr g_originalGetInstanceProcAddr = nullptr;
+
+PFN_vkVoidFunction OurDetour(const char* name) {
+    if (!name) return nullptr;
+    struct Entry { const char* name; PFN_vkVoidFunction detour; };
+    static const Entry kEntries[] = {
+        { "vkCreateInstance",        reinterpret_cast<PFN_vkVoidFunction>(&CreateInstanceHook) },
+        { "vkCreateDevice",          reinterpret_cast<PFN_vkVoidFunction>(&CreateDeviceHook) },
+        { "vkGetDeviceQueue",        reinterpret_cast<PFN_vkVoidFunction>(&GetDeviceQueueHook) },
+        { "vkCreateSwapchainKHR",    reinterpret_cast<PFN_vkVoidFunction>(&CreateSwapchainHook) },
+        { "vkDestroySwapchainKHR",   reinterpret_cast<PFN_vkVoidFunction>(&DestroySwapchainHook) },
+        { "vkQueuePresentKHR",       reinterpret_cast<PFN_vkVoidFunction>(&QueuePresentHook) },
+        { "vkCreateWin32SurfaceKHR", reinterpret_cast<PFN_vkVoidFunction>(&CreateWin32SurfaceHook) },
+    };
+    for (const auto& entry : kEntries) {
+        if (std::strcmp(entry.name, name) == 0) return entry.detour;
+    }
+    return nullptr;
+}
+
+PFN_vkVoidFunction VKAPI_CALL GetDeviceProcAddrHook(VkDevice device, const char* name) {
+    PFN_vkVoidFunction real = g_originalGetDeviceProcAddr(device, name);
+    // Only substitute a function the driver actually provides for this device;
+    // a null answer (extension not enabled) must stay null.
+    if (real) {
+        if (PFN_vkVoidFunction ours = OurDetour(name)) return ours;
+    }
+    return real;
+}
+
+PFN_vkVoidFunction VKAPI_CALL GetInstanceProcAddrHook(VkInstance instance, const char* name) {
+    PFN_vkVoidFunction real = g_originalGetInstanceProcAddr(instance, name);
+    if (real) {
+        if (PFN_vkVoidFunction ours = OurDetour(name)) return ours;
+    }
+    return real;
+}
+
 bool Hook(const char* name, void* detour, void** original) {
     void* target = reinterpret_cast<void*>(GetProcAddress(g_loader, name));
     if (!target) {
@@ -295,6 +344,15 @@ bool InstallVulkanHooks() {
     if (!ok) {
         OVERLAY_LOG("failed to install the Vulkan hooks");
         return false;
+    }
+
+    // Optional: without them, games that load device functions through
+    // vkGetDeviceProcAddr get no overlay, but nothing else is affected.
+    if (!Hook("vkGetDeviceProcAddr", reinterpret_cast<void*>(&GetDeviceProcAddrHook),
+              reinterpret_cast<void**>(&g_originalGetDeviceProcAddr)) ||
+        !Hook("vkGetInstanceProcAddr", reinterpret_cast<void*>(&GetInstanceProcAddrHook),
+              reinterpret_cast<void**>(&g_originalGetInstanceProcAddr))) {
+        OVERLAY_LOG("failed to hook the Vulkan proc-address lookups");
     }
 
     g_installed = true;

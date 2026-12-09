@@ -65,6 +65,18 @@ private:
     uint32_t openedTexWidth_ = 0;
     uint32_t openedTexHeight_ = 0;
 
+    // The last handle that could not be opened, and frames since it was tried.
+    uint64_t failedHandle_ = 0;
+    uint32_t failedRetryCountdown_ = 0;
+
+    // Legacy texture without a keyed mutex: the host and we take turns by frame
+    // number (see legacyConsumedFrame in shared_state.h), as the D3D10 renderer does.
+    void ServiceFrameHandshake(SharedState* state, bool visible);
+    bool         frameHandshake_ = false;
+    ID3D11Query* copyDone_ = nullptr;
+    uint32_t     copyInFlight_ = 0;    // frame being copied, 0 = none
+    uint32_t     lastTakenFrame_ = 0;  // newest frame copied or skipped
+
     bool initialized_ = false;
     bool pipelineFailed_ = false;
 };

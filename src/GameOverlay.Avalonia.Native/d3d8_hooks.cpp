@@ -1,11 +1,19 @@
 // Direct3D 8 present hooks.
 //
-// D3D8, like D3D9, has no DXGI, so it is hooked exactly like OpenGL and Vulkan
-// are: by reading the device vtable from a throwaway probe device and patching
-// the functions in place with MinHook. We hook EndScene (where the game is
-// mid-scene and the backbuffer is the current target, so the overlay can be
-// drawn) and Reset (to drop our D3DPOOL_DEFAULT texture before the device is
-// reset).
+// D3D8, like D3D9, has no DXGI and no global present entry point, so the device
+// vtable can only be reached through a live device. The obvious route - create a
+// throwaway probe device and read its vtable - fails for the games that matter:
+// a D3D8 title that owns the display in exclusive fullscreen makes a second
+// CreateDevice return D3DERR_DEVICELOST, so the probe never gets a device.
+//
+// Instead we intercept the game's own device creation. IDirect3D8::CreateDevice
+// lives in d3d8.dll and is shared by every IDirect3D8, so patching it once (its
+// address read from a factory-only Direct3DCreate8, which never touches the
+// adapter) catches the game's call. In that detour we read EndScene and Reset
+// from the real device the game just created and hook those. We hook EndScene
+// (where the game is mid-scene and the backbuffer is the current target, so the
+// overlay can be drawn) and Reset (to drop our D3DPOOL_DEFAULT texture before
+// the device is reset).
 //
 // Direct3DCreate8 is resolved with GetProcAddress rather than an import, so this
 // translation unit never forces d3d8.dll to load into a game that does not use
@@ -38,15 +46,24 @@ namespace {
 constexpr int kSlotReset = 14;
 constexpr int kSlotEndScene = 35;
 
+// IDirect3D8 (the factory) vtable slot for CreateDevice. D3D8 has one fewer
+// method than D3D9 here (no CheckDeviceFormatConversion), so this is 15, not 16.
+constexpr int kSlotCreateDevice = 15;
+
 using EndSceneFn = HRESULT(STDMETHODCALLTYPE*)(IDirect3DDevice8*);
 using ResetFn = HRESULT(STDMETHODCALLTYPE*)(IDirect3DDevice8*, D3DPRESENT_PARAMETERS*);
+using CreateDeviceFn = HRESULT(STDMETHODCALLTYPE*)(IDirect3D8*, UINT, D3DDEVTYPE, HWND, DWORD,
+                                                   D3DPRESENT_PARAMETERS*, IDirect3DDevice8**);
 using Direct3DCreate8Fn = IDirect3D8*(WINAPI*)(UINT);
 
-EndSceneFn g_originalEndScene = nullptr;
-ResetFn    g_originalReset = nullptr;
+EndSceneFn     g_originalEndScene = nullptr;
+ResetFn        g_originalReset = nullptr;
+CreateDeviceFn g_originalCreateDevice = nullptr;
 
 D3D8Renderer g_renderer8;
-bool         g_installed = false;
+bool         g_installed = false;          // EndScene/Reset present hooks live
+bool         g_createDeviceHooked = false; // IDirect3D8::CreateDevice hook armed
+bool         g_deviceHooked = false;       // present hooks captured from a device
 bool         g_published = false;
 thread_local bool tls_inEndScene = false;
 
@@ -138,90 +155,17 @@ HRESULT STDMETHODCALLTYPE ResetDetour(IDirect3DDevice8* device, D3DPRESENT_PARAM
     return hr;
 }
 
-// Creates a throwaway device and captures the EndScene and Reset function
-// pointers from its vtable, then releases it. The pointers themselves stay valid
-// because the functions live in d3d8.dll, which remains loaded - but the vtable
-// *array* can be a per-object heap allocation that Release frees, so we must
-// read the slots we need before releasing and never keep the vtable pointer.
-bool CaptureTargets(void*& endScene, void*& reset) {
-    HMODULE d3d8 = GetModuleHandleW(L"d3d8.dll");
-    if (!d3d8) return false;   // not a D3D8 game; nothing to hook
+// Installs the EndScene/Reset present hooks by reading their slots from a real
+// device the game just created. This never creates a device of its own, which
+// is what lets it work when the game holds the adapter in exclusive fullscreen
+// (a second CreateDevice would fail with D3DERR_DEVICELOST).
+void InstallPresentHooksFromDevice(IDirect3DDevice8* device) {
+    if (g_deviceHooked || !device) return;
+    g_deviceHooked = true;
 
-    auto create = reinterpret_cast<Direct3DCreate8Fn>(GetProcAddress(d3d8, "Direct3DCreate8"));
-    if (!create) return false;
-
-    IDirect3D8* d3d = create(D3D_SDK_VERSION);
-    if (!d3d) {
-        OVERLAY_LOG("Direct3DCreate8 returned null");
-        return false;
-    }
-
-    WNDCLASSEXW wc{ sizeof(wc) };
-    wc.lpfnWndProc = DefWindowProcW;
-    wc.hInstance = GetModuleHandleW(nullptr);
-    wc.lpszClassName = L"AvaloniaOverlayD3D8Probe";
-    RegisterClassExW(&wc);
-
-    // A real, non-degenerate window: a 1x1 window has essentially no client
-    // area, and deriving a backbuffer from that can make CreateDevice fail. The
-    // window is never shown.
-    HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"", WS_OVERLAPPEDWINDOW,
-                                0, 0, 256, 256, nullptr, nullptr, wc.hInstance, nullptr);
-    if (!hwnd) {
-        d3d->Release();
-        OVERLAY_LOG("D3D8 probe window creation failed: %lu", GetLastError());
-        return false;
-    }
-
-    // Backbuffer derived from the window (UNKNOWN format + zero size), the
-    // canonical dummy-device recipe. D3DCREATE_MULTITHREADED because the game is
-    // rendering on its own thread while we create this second device in the same
-    // process; without it the runtime is not thread-safe and can fault.
-    D3DPRESENT_PARAMETERS pp{};
-    pp.Windowed = TRUE;
-    pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
-    pp.BackBufferFormat = D3DFMT_UNKNOWN;
-    pp.hDeviceWindow = hwnd;
-
-    const DWORD behavior = D3DCREATE_SOFTWARE_VERTEXPROCESSING
-                         | D3DCREATE_MULTITHREADED | D3DCREATE_FPU_PRESERVE;
-
-    IDirect3DDevice8* device = nullptr;
-    HRESULT hr = d3d->CreateDevice(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, hwnd, behavior, &pp, &device);
-    if (FAILED(hr) || !device) {
-        // Fall back to the reference rasterizer purely to read the vtable; the
-        // slots are identical regardless of device type.
-        hr = d3d->CreateDevice(D3DADAPTER_DEFAULT, D3DDEVTYPE_REF, hwnd, behavior, &pp, &device);
-    }
-
-    if (FAILED(hr) || !device) {
-        DestroyWindow(hwnd);
-        d3d->Release();
-        OVERLAY_LOG("D3D8 probe device creation failed: 0x%08lX", static_cast<unsigned long>(hr));
-        return false;
-    }
-
-    // Read the two slots we need *now*, while the device (and therefore its
-    // vtable) is still alive; keeping the vtable pointer to dereference after
-    // Release would be a use-after-free on drivers with per-object vtables.
     void** vtable = *reinterpret_cast<void***>(device);
-    endScene = vtable[kSlotEndScene];
-    reset = vtable[kSlotReset];
-
-    device->Release();
-    DestroyWindow(hwnd);
-    d3d->Release();
-    return true;
-}
-
-} // namespace
-
-bool InstallD3D8Hooks() {
-    if (g_installed) return true;
-
-    void* endScene = nullptr;
-    void* reset = nullptr;
-    if (!CaptureTargets(endScene, reset)) return false;
+    void* endScene = vtable[kSlotEndScene];
+    void* reset = vtable[kSlotReset];
 
     bool ok = MH_CreateHook(endScene, reinterpret_cast<void*>(&EndSceneDetour),
                             reinterpret_cast<void**>(&g_originalEndScene)) == MH_OK;
@@ -232,20 +176,140 @@ bool InstallD3D8Hooks() {
         ok &= MH_EnableHook(reset) == MH_OK;
     }
 
-    if (!ok) {
+    if (ok) {
+        g_installed = true;
+        OVERLAY_LOG("D3D8 present hooks installed (EndScene, Reset)");
+    } else {
         OVERLAY_LOG("failed to hook D3D8 EndScene/Reset");
+    }
+}
+
+// Intercepts the game's own IDirect3D8::CreateDevice. The real device it returns
+// carries the vtable we need; reading EndScene/Reset from it avoids ever
+// creating a competing device.
+HRESULT STDMETHODCALLTYPE CreateDeviceDetour(IDirect3D8* self, UINT adapter, D3DDEVTYPE type,
+                                             HWND focusWindow, DWORD behavior,
+                                             D3DPRESENT_PARAMETERS* params,
+                                             IDirect3DDevice8** returnedDevice) {
+    HRESULT hr = g_originalCreateDevice(self, adapter, type, focusWindow, behavior,
+                                        params, returnedDevice);
+    if (SUCCEEDED(hr) && returnedDevice && *returnedDevice)
+        InstallPresentHooksFromDevice(*returnedDevice);
+    return hr;
+}
+
+// Late attach: the game created its device before we arrived, so the
+// CreateDevice hook will never see it. Create a throwaway device of our own
+// instead; it goes through the hooked CreateDevice, which reads EndScene and
+// Reset from it (the slots are shared by every HAL device). This can fail while
+// the game holds exclusive fullscreen (D3DERR_DEVICELOST), which is why it is
+// only the late-attach fallback.
+void ProbeForPresentHooks(IDirect3D8* d3d) {
+    WNDCLASSEXW wc{ sizeof(wc) };
+    wc.lpfnWndProc = DefWindowProcW;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpszClassName = L"AvaloniaOverlayD3D8Probe";
+    RegisterClassExW(&wc);
+
+    // A real, non-degenerate window: deriving a backbuffer from a 1x1 client
+    // area can make CreateDevice fail. The window is never shown.
+    HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"", WS_OVERLAPPEDWINDOW, 0, 0, 256, 256,
+                                nullptr, nullptr, wc.hInstance, nullptr);
+    if (!hwnd) {
+        OVERLAY_LOG("D3D8 probe window creation failed: %lu", GetLastError());
+        return;
+    }
+
+    // MULTITHREADED: the game is rendering on its own thread meanwhile.
+    D3DPRESENT_PARAMETERS pp{};
+    pp.Windowed = TRUE;
+    pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
+    pp.BackBufferFormat = D3DFMT_UNKNOWN;
+    pp.hDeviceWindow = hwnd;
+    const DWORD behavior = D3DCREATE_SOFTWARE_VERTEXPROCESSING | D3DCREATE_MULTITHREADED |
+                           D3DCREATE_FPU_PRESERVE;
+
+    IDirect3DDevice8* device = nullptr;
+    HRESULT hr = d3d->CreateDevice(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, hwnd, behavior, &pp,
+                                   &device);
+    if (hr == D3DERR_INVALIDCALL) {
+        // D3D8 is stricter than D3D9 about a windowed backbuffer: it can refuse
+        // UNKNOWN and want the adapter's current format, which a fullscreen game
+        // may have switched to 16-bit.
+        D3DDISPLAYMODE mode{};
+        if (SUCCEEDED(d3d->GetAdapterDisplayMode(D3DADAPTER_DEFAULT, &mode))) {
+            pp.BackBufferFormat = mode.Format;
+            hr = d3d->CreateDevice(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, hwnd, behavior, &pp,
+                                   &device);
+        }
+    }
+    if (FAILED(hr) || !device) {
+        // The reference rasterizer, purely to read the vtable: d3d8.dll uses the
+        // same device class for both, and REF does not compete for the adapter
+        // the game holds in exclusive fullscreen.
+        hr = d3d->CreateDevice(D3DADAPTER_DEFAULT, D3DDEVTYPE_REF, hwnd, behavior, &pp, &device);
+    }
+    if (SUCCEEDED(hr) && device) {
+        device->Release();
+        OVERLAY_LOG("D3D8 late attach: present hooks taken from a probe device");
+    } else {
+        OVERLAY_LOG("D3D8 late attach: probe device creation failed: 0x%08lX",
+                    static_cast<unsigned long>(hr));
+    }
+    DestroyWindow(hwnd);
+}
+
+} // namespace
+
+bool InstallD3D8Hooks(bool mayBeRunning) {
+    if (g_createDeviceHooked) return true;
+
+    HMODULE d3d8 = GetModuleHandleW(L"d3d8.dll");
+    if (!d3d8) return false;   // not a D3D8 game yet; the LoadLibrary hook retries
+
+    auto create = reinterpret_cast<Direct3DCreate8Fn>(GetProcAddress(d3d8, "Direct3DCreate8"));
+    if (!create) return false;
+
+    // Direct3DCreate8 only allocates the IDirect3D8 factory; unlike CreateDevice
+    // it never touches the adapter, so it is safe even while the game owns the
+    // display in exclusive fullscreen. We use it purely to read the shared
+    // CreateDevice slot, then release it.
+    IDirect3D8* d3d = create(D3D_SDK_VERSION);
+    if (!d3d) {
+        OVERLAY_LOG("Direct3DCreate8 returned null");
         return false;
     }
 
-    g_installed = true;
-    OVERLAY_LOG("D3D8 present hooks installed (EndScene, Reset)");
+    void** vtable = *reinterpret_cast<void***>(d3d);
+    void* createDevice = vtable[kSlotCreateDevice];
+
+    bool ok = MH_CreateHook(createDevice, reinterpret_cast<void*>(&CreateDeviceDetour),
+                            reinterpret_cast<void**>(&g_originalCreateDevice)) == MH_OK;
+    if (ok) ok = MH_EnableHook(createDevice) == MH_OK;
+
+    if (!ok) {
+        d3d->Release();
+        OVERLAY_LOG("failed to hook IDirect3D8::CreateDevice");
+        return false;
+    }
+
+    g_createDeviceHooked = true;
+    if (mayBeRunning) {
+        ProbeForPresentHooks(d3d);
+    } else {
+        OVERLAY_LOG("D3D8 CreateDevice hook armed; waiting for the game to create its device");
+    }
+    d3d->Release();
     return true;
 }
 
 void RemoveD3D8Hooks() {
-    if (!g_installed) return;
+    if (!g_installed && !g_createDeviceHooked) return;
     g_renderer8.Shutdown();
     g_installed = false;
+    g_createDeviceHooked = false;
+    g_deviceHooked = false;
+    g_published = false;
 }
 
 } // namespace overlay

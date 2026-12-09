@@ -50,8 +50,9 @@ internal struct SharedState
     public uint CpuFrameGeneration;
     public uint CpuFrameSeq;
 
-    // reserved[2]
-    private uint _r2, _r3;
+    // --- D3D10 legacy-texture handshake (see shared_state.h) ---
+    public uint LegacyConsumedFrame;
+    public uint LegacyTextureRequested;
 }
 
 /// <summary>The graphics API a game renders with, reported by the payload.</summary>
@@ -135,7 +136,7 @@ internal struct InputRingHeader
 /// </summary>
 internal sealed unsafe class OverlaySharedState : IDisposable
 {
-    public const uint AbiVersion = 6;
+    public const uint AbiVersion = 7;
 
     /// <summary>Must match <c>overlay::kInputRingCapacity</c>.</summary>
     public const int InputRingCapacity = 512;
@@ -288,6 +289,18 @@ internal sealed unsafe class OverlaySharedState : IDisposable
         get => Volatile.Read(ref _state->ProduceFenceValue);
         set => Volatile.Write(ref _state->ProduceFenceValue, value);
     }
+
+    /// <summary>
+    /// The newest D3D10 frame the payload has finished copying out of the
+    /// legacy texture. Written by the payload.
+    /// </summary>
+    public uint LegacyConsumedFrame => Volatile.Read(ref _state->LegacyConsumedFrame);
+
+    /// <summary>
+    /// Set by a D3D11 payload whose device refuses the NT-handle texture; the
+    /// producer then switches to a legacy keyed-mutex texture.
+    /// </summary>
+    public bool LegacyTextureRequested => Volatile.Read(ref _state->LegacyTextureRequested) != 0;
 
     // --- D3D9 CPU frame transport (host writes) ---------------------------
 

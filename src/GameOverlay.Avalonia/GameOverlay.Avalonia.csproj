@@ -60,54 +60,36 @@
     <Compile Remove="Platform/Windows/**/*.cs" />
   </ItemGroup>
 
-  <!-- The injected native payload ships as a win-x64 native runtime asset, so a
-       package or project reference lands it next to the consumer's binary. Built
-       by CMake into build/bin; build.ps1 runs that before packing. Windows TFM
-       only. -->
-  <ItemGroup Condition="'$(TargetFramework)' == '$(WindowsTfm)'">
-    <None Include="$(MSBuildThisFileDirectory)..\..\build\bin\GameOverlay.Native.dll"
-          Condition="Exists('$(MSBuildThisFileDirectory)..\..\build\bin\GameOverlay.Native.dll')"
-          Link="GameOverlay.Native.dll"
-          Pack="true"
-          PackagePath="runtimes/win-x64/native/"
-          CopyToOutputDirectory="PreserveNewest" />
-    <!-- The x86 payload for 32-bit (WoW64) games. The host is always x64, so this
-         cannot ship as a win-x86 RID asset (it would not deploy for a win-x64
-         app); it rides alongside the x64 payload in an x86/ subfolder, which
-         ResolvePayloadPath probes when the target is 32-bit. Built by CMake into
-         build-x86/bin (see build.ps1). -->
-    <None Include="$(MSBuildThisFileDirectory)..\..\build-x86\bin\GameOverlay.Native.dll"
-          Condition="Exists('$(MSBuildThisFileDirectory)..\..\build-x86\bin\GameOverlay.Native.dll')"
-          Link="x86\GameOverlay.Native.dll"
-          Pack="true"
-          PackagePath="runtimes/win-x64/native/x86/"
-          CopyToOutputDirectory="PreserveNewest" />
-  </ItemGroup>
+  <!-- The injected native payload is produced by CMake (build.ps1 / build.sh) into
+       build/bin (x64), build-x86/bin (x86, for 32-bit/WoW64 games) and
+       build-linux/bin (.so + Vulkan layer). It is not committed to git.
 
-  <!-- The Linux payload ships as a linux-x64 native runtime asset (built by
-       build.sh / CMake into build-linux/bin), the counterpart of the win-x64
-       DLL above. -->
-  <ItemGroup Condition="'$(TargetFramework)' == 'net10.0'">
-    <None Include="$(MSBuildThisFileDirectory)..\..\build-linux\bin\GameOverlay.Native.so"
-          Condition="Exists('$(MSBuildThisFileDirectory)..\..\build-linux\bin\GameOverlay.Native.so')"
-          Link="GameOverlay.Native.so"
-          Pack="true"
-          PackagePath="runtimes/linux-x64/native/"
-          CopyToOutputDirectory="PreserveNewest" />
-    <!-- The Vulkan overlay layer + its manifest ride alongside the payload so
-         VK_LAYER_PATH (the app dir) finds them. -->
-    <None Include="$(MSBuildThisFileDirectory)..\..\build-linux\bin\libVkLayer_gameoverlay.so"
-          Condition="Exists('$(MSBuildThisFileDirectory)..\..\build-linux\bin\libVkLayer_gameoverlay.so')"
-          Link="libVkLayer_gameoverlay.so"
-          Pack="true"
-          PackagePath="runtimes/linux-x64/native/"
-          CopyToOutputDirectory="PreserveNewest" />
-    <None Include="$(MSBuildThisFileDirectory)..\..\build-linux\bin\VkLayer_gameoverlay.json"
-          Condition="Exists('$(MSBuildThisFileDirectory)..\..\build-linux\bin\VkLayer_gameoverlay.json')"
-          Link="VkLayer_gameoverlay.json"
-          Pack="true"
-          PackagePath="runtimes/linux-x64/native/"
-          CopyToOutputDirectory="PreserveNewest" />
+       The payload is built and staged by the targets at the bottom of this file so
+       that a plain `dotnet build` / full IDE rebuild produces it (given CMake + a
+       C++ toolchain). The output paths and CMake target name (GameOverlay.Native)
+       are centralised here. -->
+  <PropertyGroup>
+    <_GameOverlayRepoDir>$(MSBuildThisFileDirectory)..\..</_GameOverlayRepoDir>
+    <_GameOverlayNativeX64>$(_GameOverlayRepoDir)\build\bin\GameOverlay.Native.dll</_GameOverlayNativeX64>
+    <_GameOverlayNativeX86>$(_GameOverlayRepoDir)\build-x86\bin\GameOverlay.Native.dll</_GameOverlayNativeX86>
+    <_GameOverlayNativeSo>$(_GameOverlayRepoDir)\build-linux\bin\GameOverlay.Native.so</_GameOverlayNativeSo>
+    <_GameOverlayVkLayerSo>$(_GameOverlayRepoDir)\build-linux\bin\libVkLayer_gameoverlay.so</_GameOverlayVkLayerSo>
+    <_GameOverlayVkLayerJson>$(_GameOverlayRepoDir)\build-linux\bin\VkLayer_gameoverlay.json</_GameOverlayVkLayerJson>
+    <!-- Dynamically-added None items copy to output reliably but do not pack
+         reliably (NuGet content collection doesn't depend on AssignTargetPaths).
+         Pack the native assets through the supported per-TFM content hook. -->
+    <TargetsForTfmSpecificContentInPackage>$(TargetsForTfmSpecificContentInPackage);_PackGameOverlayNative</TargetsForTfmSpecificContentInPackage>
+  </PropertyGroup>
+
+  <!-- Native sources; used as the incremental-build Inputs so MSBuild (and thus
+       the C++ compiler) is skipped when the payload is newer than every source. -->
+  <ItemGroup>
+    <_GameOverlayNativeSource Include="$(_GameOverlayRepoDir)\src\GameOverlay.Avalonia.Native\**\*.cpp" />
+    <_GameOverlayNativeSource Include="$(_GameOverlayRepoDir)\src\GameOverlay.Avalonia.Native\**\*.h" />
+    <_GameOverlayNativeSource Include="$(_GameOverlayRepoDir)\src\GameOverlay.Avalonia.Native\**\*.hpp" />
+    <_GameOverlayNativeSource Include="$(_GameOverlayRepoDir)\src\GameOverlay.Avalonia.Native\**\*.def" />
+    <_GameOverlayNativeSource Include="$(_GameOverlayRepoDir)\src\GameOverlay.Avalonia.Native\**\CMakeLists.txt" />
+    <_GameOverlayNativeSource Include="$(_GameOverlayRepoDir)\CMakeLists.txt" />
   </ItemGroup>
 
   <!-- The sample app reaches the internal engine (session, test-pattern source)
@@ -118,5 +100,141 @@
          internal OverlaySession + TestPatternFrameSource without Avalonia. -->
     <InternalsVisibleTo Include="GameOverlay.Linux.TestHost" />
   </ItemGroup>
+
+  <!-- ===================================================================== -->
+  <!-- Native payload build (CMake) + staging                                -->
+  <!--                                                                       -->
+  <!-- The native payload is built by CMake, not the C# compiler, so these   -->
+  <!-- targets invoke CMake as part of the managed build. They are gated on  -->
+  <!-- CMake being available: contributors without a C++ toolchain still get -->
+  <!-- a clean managed build (the overlay is opt-in and off by default), the -->
+  <!-- payload is simply absent. Gated on $(TargetFramework) so they run     -->
+  <!-- per-inner-build only (empty in the multi-targeting outer build).      -->
+  <!-- ===================================================================== -->
+
+  <!-- Detect cmake on PATH (a bare 'cmake' can't be probed with Exists). -->
+  <Target Name="_ProbeGameOverlayCMake">
+    <Exec Condition="'$(OS)' == 'Windows_NT'"
+          Command="where cmake"
+          ContinueOnError="true"
+          StandardOutputImportance="low"
+          StandardErrorImportance="low">
+      <Output TaskParameter="ExitCode" PropertyName="_GameOverlayCMakeExit" />
+    </Exec>
+    <Exec Condition="'$(OS)' != 'Windows_NT'"
+          Command="command -v cmake"
+          ContinueOnError="true"
+          StandardOutputImportance="low"
+          StandardErrorImportance="low">
+      <Output TaskParameter="ExitCode" PropertyName="_GameOverlayCMakeExit" />
+    </Exec>
+    <PropertyGroup>
+      <_GameOverlayHasCMake Condition="'$(_GameOverlayCMakeExit)' == '0'">true</_GameOverlayHasCMake>
+    </PropertyGroup>
+    <Warning Condition="'$(_GameOverlayHasCMake)' != 'true'"
+             Text="CMake was not found on PATH; the GameOverlay native payload will not be built. The in-game overlay is opt-in and off by default. Install CMake (>= 3.20) and the Visual Studio 'Desktop development with C++' workload to enable it." />
+  </Target>
+
+  <!-- Windows: build the x64 payload into build/ and the x86 payload into
+       build-x86/ (the x64 host injects the x86 payload into 32-bit games). -->
+  <Target Name="BuildGameOverlayNativeWindows"
+          Condition="'$(TargetFramework)' == '$(WindowsTfm)' and '$(OS)' == 'Windows_NT'"
+          DependsOnTargets="_ProbeGameOverlayCMake"
+          Inputs="@(_GameOverlayNativeSource)"
+          Outputs="$(_GameOverlayNativeX64);$(_GameOverlayNativeX86)"
+          BeforeTargets="AssignTargetPaths">
+    <PropertyGroup>
+      <_GameOverlayCMakeConfig>$(Configuration)</_GameOverlayCMakeConfig>
+      <_GameOverlayCMakeConfig Condition="'$(_GameOverlayCMakeConfig)' == ''">Release</_GameOverlayCMakeConfig>
+    </PropertyGroup>
+    <Message Condition="'$(_GameOverlayHasCMake)' == 'true'" Importance="high"
+             Text="Building GameOverlay native payload (x64 + x86, $(_GameOverlayCMakeConfig))..." />
+    <Exec Condition="'$(_GameOverlayHasCMake)' == 'true' and !Exists('$(_GameOverlayRepoDir)\build\CMakeCache.txt')"
+          Command="cmake -S &quot;$(_GameOverlayRepoDir)&quot; -B &quot;$(_GameOverlayRepoDir)\build&quot; -G &quot;Visual Studio 17 2022&quot; -A x64" />
+    <Exec Condition="'$(_GameOverlayHasCMake)' == 'true'"
+          Command="cmake --build &quot;$(_GameOverlayRepoDir)\build&quot; --config $(_GameOverlayCMakeConfig) --target GameOverlay.Native" />
+    <Exec Condition="'$(_GameOverlayHasCMake)' == 'true' and !Exists('$(_GameOverlayRepoDir)\build-x86\CMakeCache.txt')"
+          Command="cmake -S &quot;$(_GameOverlayRepoDir)&quot; -B &quot;$(_GameOverlayRepoDir)\build-x86&quot; -G &quot;Visual Studio 17 2022&quot; -A Win32" />
+    <Exec Condition="'$(_GameOverlayHasCMake)' == 'true'"
+          Command="cmake --build &quot;$(_GameOverlayRepoDir)\build-x86&quot; --config $(_GameOverlayCMakeConfig) --target GameOverlay.Native" />
+  </Target>
+
+  <!-- Linux: build the .so payload and the Vulkan overlay layer into build-linux/.
+       The layer's JSON manifest is emitted next to it at CMake configure time. -->
+  <Target Name="BuildGameOverlayNativeLinux"
+          Condition="'$(TargetFramework)' == 'net10.0' and '$(OS)' != 'Windows_NT'"
+          DependsOnTargets="_ProbeGameOverlayCMake"
+          Inputs="@(_GameOverlayNativeSource)"
+          Outputs="$(_GameOverlayNativeSo);$(_GameOverlayVkLayerSo)"
+          BeforeTargets="AssignTargetPaths">
+    <PropertyGroup>
+      <_GameOverlayCMakeConfig>$(Configuration)</_GameOverlayCMakeConfig>
+      <_GameOverlayCMakeConfig Condition="'$(_GameOverlayCMakeConfig)' == ''">Release</_GameOverlayCMakeConfig>
+    </PropertyGroup>
+    <Message Condition="'$(_GameOverlayHasCMake)' == 'true'" Importance="high"
+             Text="Building GameOverlay native payload (Linux, $(_GameOverlayCMakeConfig))..." />
+    <Exec Condition="'$(_GameOverlayHasCMake)' == 'true' and !Exists('$(_GameOverlayRepoDir)/build-linux/CMakeCache.txt')"
+          Command="cmake -S &quot;$(_GameOverlayRepoDir)&quot; -B &quot;$(_GameOverlayRepoDir)/build-linux&quot; -DCMAKE_BUILD_TYPE=$(_GameOverlayCMakeConfig)" />
+    <Exec Condition="'$(_GameOverlayHasCMake)' == 'true'"
+          Command="cmake --build &quot;$(_GameOverlayRepoDir)/build-linux&quot; --target GameOverlay.Native VkLayer_gameoverlay" />
+  </Target>
+
+  <!-- Stage the freshly-built payload as copy-to-output items. Added inside a
+       target (not statically) because a static Condition="Exists(...)" item is
+       evaluated before the build targets above run. Running before
+       AssignTargetPaths means these flow to this project's output AND transitively
+       to a referencing project's (the launcher's) output. -->
+  <Target Name="_AddGameOverlayNativeItems"
+          AfterTargets="BuildGameOverlayNativeWindows;BuildGameOverlayNativeLinux"
+          BeforeTargets="AssignTargetPaths">
+    <ItemGroup Condition="'$(TargetFramework)' == '$(WindowsTfm)'">
+      <None Include="$(_GameOverlayNativeX64)"
+            Condition="Exists('$(_GameOverlayNativeX64)')"
+            Link="GameOverlay.Native.dll"
+            CopyToOutputDirectory="PreserveNewest" />
+      <None Include="$(_GameOverlayNativeX86)"
+            Condition="Exists('$(_GameOverlayNativeX86)')"
+            Link="x86\GameOverlay.Native.dll"
+            CopyToOutputDirectory="PreserveNewest" />
+    </ItemGroup>
+    <ItemGroup Condition="'$(TargetFramework)' == 'net10.0'">
+      <None Include="$(_GameOverlayNativeSo)"
+            Condition="Exists('$(_GameOverlayNativeSo)')"
+            Link="GameOverlay.Native.so"
+            CopyToOutputDirectory="PreserveNewest" />
+      <None Include="$(_GameOverlayVkLayerSo)"
+            Condition="Exists('$(_GameOverlayVkLayerSo)')"
+            Link="libVkLayer_gameoverlay.so"
+            CopyToOutputDirectory="PreserveNewest" />
+      <None Include="$(_GameOverlayVkLayerJson)"
+            Condition="Exists('$(_GameOverlayVkLayerJson)')"
+            Link="VkLayer_gameoverlay.json"
+            CopyToOutputDirectory="PreserveNewest" />
+    </ItemGroup>
+  </Target>
+
+  <!-- Pack the native payload as RID-specific runtime assets (dotnet pack). -->
+  <Target Name="_PackGameOverlayNative"
+          DependsOnTargets="BuildGameOverlayNativeWindows;BuildGameOverlayNativeLinux">
+    <ItemGroup Condition="'$(TargetFramework)' == '$(WindowsTfm)'">
+      <TfmSpecificPackageFile Include="$(_GameOverlayNativeX64)"
+                              Condition="Exists('$(_GameOverlayNativeX64)')"
+                              PackagePath="runtimes/win-x64/native/GameOverlay.Native.dll" />
+      <TfmSpecificPackageFile Include="$(_GameOverlayNativeX86)"
+                              Condition="Exists('$(_GameOverlayNativeX86)')"
+                              PackagePath="runtimes/win-x64/native/x86/GameOverlay.Native.dll" />
+    </ItemGroup>
+    <ItemGroup Condition="'$(TargetFramework)' == 'net10.0'">
+      <TfmSpecificPackageFile Include="$(_GameOverlayNativeSo)"
+                              Condition="Exists('$(_GameOverlayNativeSo)')"
+                              PackagePath="runtimes/linux-x64/native/GameOverlay.Native.so" />
+      <TfmSpecificPackageFile Include="$(_GameOverlayVkLayerSo)"
+                              Condition="Exists('$(_GameOverlayVkLayerSo)')"
+                              PackagePath="runtimes/linux-x64/native/libVkLayer_gameoverlay.so" />
+      <TfmSpecificPackageFile Include="$(_GameOverlayVkLayerJson)"
+                              Condition="Exists('$(_GameOverlayVkLayerJson)')"
+                              PackagePath="runtimes/linux-x64/native/VkLayer_gameoverlay.json" />
+    </ItemGroup>
+  </Target>
 
 </Project>

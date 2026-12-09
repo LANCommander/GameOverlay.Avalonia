@@ -1,5 +1,6 @@
 # --- CMake / native build output (out-of-source) ---
 /build/
+/build-x86/
 /build-linux/
 
 # --- .NET build output (per project, at any depth) ---

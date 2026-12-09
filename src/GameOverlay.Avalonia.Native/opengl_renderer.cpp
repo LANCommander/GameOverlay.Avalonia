@@ -34,6 +34,8 @@ constexpr GLenum GL_DEPTH_TEST_ = 0x0B71;
 constexpr GLenum GL_CULL_FACE_ = 0x0B44;
 constexpr GLenum GL_SCISSOR_TEST_ = 0x0C11;
 constexpr GLenum GL_FRAMEBUFFER_ = 0x8D40;
+constexpr GLenum GL_DRAW_FRAMEBUFFER_ = 0x8CA9;
+constexpr GLenum GL_COLOR_WRITEMASK_ = 0x0C23;
 constexpr GLenum GL_VIEWPORT_ = 0x0BA2;
 
 constexpr GLenum GL_BLEND_SRC_RGB_ = 0x80C9;
@@ -73,6 +75,9 @@ struct Gl {
     void   (APIENTRY* BindSampler)(GLuint, GLuint);
     void   (APIENTRY* SamplerParameteri)(GLuint, GLenum, GLint);
     void   (APIENTRY* BlendFuncSeparate)(GLenum, GLenum, GLenum, GLenum);
+    // GL 3.0 / ARB_framebuffer_object. Optional: a context without it cannot
+    // have a framebuffer object bound, so there is nothing to unbind.
+    void   (APIENTRY* BindFramebuffer)(GLenum, GLuint);
     // WGL_NV_DX_interop2
     HANDLE (APIENTRY* DXOpenDeviceNV)(void*);
     BOOL   (APIENTRY* DXCloseDeviceNV)(HANDLE);
@@ -107,6 +112,8 @@ struct Gl {
         get(BindSampler, "glBindSampler");
         get(SamplerParameteri, "glSamplerParameteri");
         get(BlendFuncSeparate, "glBlendFuncSeparate");
+        BindFramebuffer = reinterpret_cast<decltype(BindFramebuffer)>(
+            wglGetProcAddress("glBindFramebuffer"));
         get(DXOpenDeviceNV, "wglDXOpenDeviceNV");
         get(DXCloseDeviceNV, "wglDXCloseDeviceNV");
         get(DXRegisterObjectNV, "wglDXRegisterObjectNV");
@@ -151,6 +158,7 @@ void SafeRelease(T*& ptr) { if (ptr) { ptr->Release(); ptr = nullptr; } }
 struct GlStateBackup {
     GLint program = 0, vao = 0, activeTexture = 0, texture2d = 0, sampler = 0, framebuffer = 0;
     GLboolean blend = 0, depthTest = 0, cullFace = 0, scissor = 0, srgb = 0;
+    GLboolean colorMask[4]{};
     GLint viewport[4]{};
     GLint blendSrcRgb = 0, blendDstRgb = 0, blendSrcAlpha = 0, blendDstAlpha = 0;
 
@@ -171,6 +179,7 @@ struct GlStateBackup {
         cullFace = glIsEnabled(GL_CULL_FACE_);
         scissor = glIsEnabled(GL_SCISSOR_TEST_);
         srgb = glIsEnabled(GL_FRAMEBUFFER_SRGB_);
+        glGetBooleanv(GL_COLOR_WRITEMASK_, colorMask);
     }
 
     void Restore() {
@@ -189,6 +198,10 @@ struct GlStateBackup {
         gl.BlendFuncSeparate(static_cast<GLenum>(blendSrcRgb), static_cast<GLenum>(blendDstRgb),
                              static_cast<GLenum>(blendSrcAlpha), static_cast<GLenum>(blendDstAlpha));
         glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
+        glColorMask(colorMask[0], colorMask[1], colorMask[2], colorMask[3]);
+        if (gl.BindFramebuffer) {
+            gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER_, static_cast<GLuint>(framebuffer));
+        }
     }
 
     static void Toggle(GLenum cap, GLboolean on) {
@@ -401,6 +414,14 @@ void OpenGLRenderer::Render(HDC hdc, SharedState* state) {
         }
         locked_ = true;
     }
+
+    // The window's own backbuffer, whatever the game left bound: an engine that
+    // renders into a framebuffer object may still have it bound at SwapBuffers
+    // (LOVE does while loading), and the overlay would land in it unseen.
+    if (gl.BindFramebuffer && backup.framebuffer != 0) {
+        gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER_, 0);
+    }
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
 
     RECT rc{};
     HWND hwnd = WindowFromDC(hdc);

@@ -1,6 +1,7 @@
 #include "d3d12_renderer.h"
 
 #include <d3dcompiler.h>
+#include "hooks.h"
 #include "log.h"
 
 #pragma comment(lib, "d3d12.lib")
@@ -36,6 +37,9 @@ DXGI_FORMAT StripSrgb(DXGI_FORMAT format) {
     case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: return DXGI_FORMAT_R8G8B8A8_UNORM;
     case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: return DXGI_FORMAT_B8G8R8A8_UNORM;
     case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB: return DXGI_FORMAT_B8G8R8X8_UNORM;
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS:   return DXGI_FORMAT_R8G8B8A8_UNORM;
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS:   return DXGI_FORMAT_B8G8R8A8_UNORM;
+    case DXGI_FORMAT_B8G8R8X8_TYPELESS:   return DXGI_FORMAT_B8G8R8X8_UNORM;
     default:                              return format;
     }
 }
@@ -47,82 +51,104 @@ void SafeRelease(T*& ptr) {
 
 } // namespace
 
-bool D3D12Renderer::EnsureInitialized(IDXGISwapChain* swapChain, ID3D12CommandQueue* queue,
-                                      SharedState* state) {
+// COM identity: two interface pointers are the same object exactly when their
+// IUnknowns are equal. Wrapping layers (Streamline, capture tools) can hand out
+// different pointers for the same device, so raw pointer equality is not enough.
+static bool SameComObject(IUnknown* a, IUnknown* b) {
+    if (!a || !b) return false;
+    if (a == b) return true;
+    IUnknown* ua = nullptr;
+    IUnknown* ub = nullptr;
+    a->QueryInterface(IID_PPV_ARGS(&ua));
+    b->QueryInterface(IID_PPV_ARGS(&ub));
+    const bool same = ua && ua == ub;
+    if (ua) ua->Release();
+    if (ub) ub->Release();
+    return same;
+}
+
+bool D3D12Renderer::EnsureInitialized(IDXGISwapChain* swapChain, SharedState* state) {
+    if (initialized_ && swapChain == boundSwapChain_) return true;
+    if (pipelineFailed_) return false;
+
+    if (!device_) {
+        HRESULT hr = swapChain->GetDevice(IID_PPV_ARGS(&device_));
+        if (FAILED(hr) || !device_) {
+            OVERLAY_LOG_ONCE("GetDevice(ID3D12Device) failed: 0x%08lX", static_cast<unsigned long>(hr));
+            pipelineFailed_ = true;
+            return false;
+        }
+    }
+
+    // A new swapchain (the game recreated it, or presents to several) may have
+    // been created on a different queue, so the queue is re-resolved for each.
+    if (!BindQueue(swapChain)) return false;
+    boundSwapChain_ = swapChain;
+
     if (initialized_) return true;
-    if (pipelineFailed_ || !queue) return false;
 
-    HRESULT hr = swapChain->GetDevice(IID_PPV_ARGS(&device_));
-    if (FAILED(hr) || !device_) {
-        OVERLAY_LOG_ONCE("GetDevice(ID3D12Device) failed: 0x%08lX", static_cast<unsigned long>(hr));
-        pipelineFailed_ = true;
-        return false;
-    }
-
-    // GetCurrentBackBufferIndex is on IDXGISwapChain3 and there is no other way
-    // to know which buffer Present is about to use.
-    hr = swapChain->QueryInterface(IID_PPV_ARGS(&swapChain3_));
-    if (FAILED(hr) || !swapChain3_) {
-        OVERLAY_LOG_ONCE("QI IDXGISwapChain3 failed: 0x%08lX", static_cast<unsigned long>(hr));
-        pipelineFailed_ = true;
-        return false;
-    }
-
-    queue_ = queue;
-    queue_->AddRef();
-
-    if (!AcquireBackBuffers(swapChain) || !CreatePipeline()) {
+    if (!CreatePipeline()) {
         pipelineFailed_ = true;
         return false;
     }
 
     state->graphicsApi = kGraphicsApiD3D12;
     initialized_ = true;
-    OVERLAY_LOG("D3D12 renderer initialized (%u buffers)", bufferCount_);
+    OVERLAY_LOG("D3D12 renderer initialized");
     return true;
 }
 
-bool D3D12Renderer::AcquireBackBuffers(IDXGISwapChain* swapChain) {
-    DXGI_SWAP_CHAIN_DESC desc{};
-    if (FAILED(swapChain->GetDesc(&desc))) return false;
+bool D3D12Renderer::BindQueue(IDXGISwapChain* swapChain) {
+    // The queue the swapchain was created on, recorded by the factory hooks. It
+    // is the only queue whose submissions are ordered against this swapchain's
+    // Present.
+    ID3D12CommandQueue* queue = LookupSwapChainQueue(swapChain);
+    if (queue && queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT) {
+        OVERLAY_LOG_ONCE("swapchain queue is not a DIRECT queue (type %d)",
+                         static_cast<int>(queue->GetDesc().Type));
+        SafeRelease(queue);
+    }
 
-    bufferCount_ = desc.BufferCount;
-    if (bufferCount_ == 0 || bufferCount_ > kMaxBuffers) {
-        OVERLAY_LOG("unsupported swapchain buffer count %u", bufferCount_);
+    char source[96] = "swapchain creation";
+    if (!queue) {
+        // Late attach: the swapchain predates the factory hooks. Of the DIRECT
+        // queues caught in ExecuteCommandLists, use the one the swapchain object
+        // references. Guessing is not an option: Unreal keeps several DIRECT
+        // queues, and drawing on the wrong one takes the device down. The scan
+        // re-runs only when a new candidate turns up.
+        const int candidates = QueueCandidateCount();
+        if (candidates != scannedCandidates_ || swapChain != scannedSwapChain_) {
+            scannedCandidates_ = candidates;
+            scannedSwapChain_ = swapChain;
+            queue = FindReferencedQueue(swapChain, source, sizeof(source));
+            if (!queue && candidates > 0) {
+                OVERLAY_LOG("D3D12: none of %d candidate queues is referenced by swapchain 0x%p",
+                            candidates, static_cast<void*>(swapChain));
+            }
+        }
+        if (queue) {
+            ID3D12Device* queueDevice = nullptr;
+            const bool sameDevice = SUCCEEDED(queue->GetDevice(IID_PPV_ARGS(&queueDevice))) &&
+                                    queueDevice && SameComObject(queueDevice, device_);
+            SafeRelease(queueDevice);
+            if (!sameDevice) SafeRelease(queue);
+        }
+    }
+
+    if (!queue) {
+        OVERLAY_LOG_ONCE("D3D12: no usable command queue yet; waiting");
         return false;
     }
-    rtvFormat_ = StripSrgb(desc.BufferDesc.Format);
 
-    D3D12_DESCRIPTOR_HEAP_DESC heapDesc{};
-    heapDesc.NumDescriptors = bufferCount_;
-    heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
-    heapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
-    if (FAILED(device_->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&rtvHeap_)))) {
-        OVERLAY_LOG("CreateDescriptorHeap(RTV) failed");
-        return false;
-    }
-    rtvSize_ = device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
-
-    D3D12_RENDER_TARGET_VIEW_DESC rtvDesc{};
-    rtvDesc.Format = rtvFormat_;
-    rtvDesc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
-
-    D3D12_CPU_DESCRIPTOR_HANDLE handle = rtvHeap_->GetCPUDescriptorHandleForHeapStart();
-    for (uint32_t i = 0; i < bufferCount_; ++i) {
-        if (FAILED(swapChain->GetBuffer(i, IID_PPV_ARGS(&backBuffers_[i])))) {
-            OVERLAY_LOG("GetBuffer(%u) failed", i);
-            return false;
-        }
-        device_->CreateRenderTargetView(backBuffers_[i], &rtvDesc, handle);
-        handle.ptr += rtvSize_;
-
-        if (!allocators_[i] &&
-            FAILED(device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
-                                                   IID_PPV_ARGS(&allocators_[i])))) {
-            OVERLAY_LOG("CreateCommandAllocator(%u) failed", i);
-            return false;
-        }
-        fenceValues_[i] = 0;
+    if (queue != queue_) {
+        // Work already queued on the old queue must not be overtaken.
+        if (queue_) WaitForIdle();
+        SafeRelease(queue_);
+        queue_ = queue;
+        for (auto& value : fenceValues_) value = 0;
+        OVERLAY_LOG("D3D12 queue bound from %s (0x%p)", source, static_cast<void*>(queue_));
+    } else {
+        queue->Release();
     }
     return true;
 }
@@ -174,6 +200,8 @@ bool D3D12Renderer::EnsureSharedTexture(SharedState* state) {
     if (handle == 0) return false;
     if (sharedTexture_ && handle == openedHandle_) return true;
 
+    // The previous texture may still be read by a submitted frame.
+    if (sharedTexture_) WaitForIdle();
     ReleaseSharedTexture();
 
     HRESULT hr = device_->OpenSharedHandle(reinterpret_cast<HANDLE>(handle),
@@ -270,10 +298,10 @@ bool D3D12Renderer::CreatePipeline() {
         return false;
     }
 
-    ID3DBlob* vs = nullptr;
-    ID3DBlob* ps = nullptr;
+    // The shaders are kept so the pipeline state can be rebuilt if the game's
+    // backbuffer format changes; a PSO is baked against one RTV format.
     hr = D3DCompile(kShaderSrc, sizeof(kShaderSrc) - 1, nullptr, nullptr, nullptr,
-                    "VSMain", "vs_5_0", 0, 0, &vs, &error);
+                    "VSMain", "vs_5_0", 0, 0, &vsBlob_, &error);
     if (FAILED(hr)) {
         OVERLAY_LOG("overlay VS compile failed: %s",
                     error ? static_cast<const char*>(error->GetBufferPointer()) : "?");
@@ -281,20 +309,58 @@ bool D3D12Renderer::CreatePipeline() {
         return false;
     }
     hr = D3DCompile(kShaderSrc, sizeof(kShaderSrc) - 1, nullptr, nullptr, nullptr,
-                    "PSMain", "ps_5_0", 0, 0, &ps, &error);
+                    "PSMain", "ps_5_0", 0, 0, &psBlob_, &error);
     if (FAILED(hr)) {
         OVERLAY_LOG("overlay PS compile failed: %s",
                     error ? static_cast<const char*>(error->GetBufferPointer()) : "?");
         SafeRelease(error);
-        SafeRelease(vs);
         return false;
     }
     SafeRelease(error);
 
+    D3D12_DESCRIPTOR_HEAP_DESC heapDesc{};
+    heapDesc.NumDescriptors = kMaxBuffers;
+    heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+    heapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+    if (FAILED(device_->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&rtvHeap_)))) {
+        OVERLAY_LOG("CreateDescriptorHeap(RTV) failed");
+        return false;
+    }
+    rtvSize_ = device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+
+    if (FAILED(device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                               IID_PPV_ARGS(&allocators_[0])))) {
+        OVERLAY_LOG("CreateCommandAllocator failed");
+        return false;
+    }
+
+    hr = device_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocators_[0],
+                                    nullptr, IID_PPV_ARGS(&commandList_));
+    if (FAILED(hr)) {
+        OVERLAY_LOG("CreateCommandList failed: 0x%08lX", static_cast<unsigned long>(hr));
+        return false;
+    }
+    commandList_->Close();
+
+    if (FAILED(device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_)))) {
+        OVERLAY_LOG("CreateFence failed");
+        return false;
+    }
+
+    return true;
+}
+
+bool D3D12Renderer::EnsurePipelineState(DXGI_FORMAT format) {
+    if (pipelineState_ && format == pipelineFormat_) return true;
+
+    // The old PSO may be referenced by a list still in flight.
+    if (pipelineState_) WaitForIdle();
+    SafeRelease(pipelineState_);
+
     D3D12_GRAPHICS_PIPELINE_STATE_DESC pso{};
     pso.pRootSignature = rootSignature_;
-    pso.VS = { vs->GetBufferPointer(), vs->GetBufferSize() };
-    pso.PS = { ps->GetBufferPointer(), ps->GetBufferSize() };
+    pso.VS = { vsBlob_->GetBufferPointer(), vsBlob_->GetBufferSize() };
+    pso.PS = { psBlob_->GetBufferPointer(), psBlob_->GetBufferSize() };
 
     pso.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
     pso.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
@@ -316,39 +382,22 @@ bool D3D12Renderer::CreatePipeline() {
     pso.SampleMask = UINT_MAX;
     pso.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
     pso.NumRenderTargets = 1;
-    pso.RTVFormats[0] = rtvFormat_;
+    pso.RTVFormats[0] = format;
     pso.SampleDesc.Count = 1;
 
-    hr = device_->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(&pipelineState_));
-    SafeRelease(vs);
-    SafeRelease(ps);
+    HRESULT hr = device_->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(&pipelineState_));
     if (FAILED(hr)) {
-        OVERLAY_LOG("CreateGraphicsPipelineState failed: 0x%08lX", static_cast<unsigned long>(hr));
+        OVERLAY_LOG_ONCE("CreateGraphicsPipelineState(fmt=%d) failed: 0x%08lX",
+                         static_cast<int>(format), static_cast<unsigned long>(hr));
         return false;
     }
-
-    hr = device_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocators_[0],
-                                    pipelineState_, IID_PPV_ARGS(&commandList_));
-    if (FAILED(hr)) {
-        OVERLAY_LOG("CreateCommandList failed: 0x%08lX", static_cast<unsigned long>(hr));
-        return false;
-    }
-    commandList_->Close();
-
-    if (FAILED(device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_)))) {
-        OVERLAY_LOG("CreateFence failed");
-        return false;
-    }
-
+    pipelineFormat_ = format;
+    OVERLAY_LOG("D3D12 pipeline built for backbuffer format %d", static_cast<int>(format));
     return true;
 }
 
 void D3D12Renderer::Render(IDXGISwapChain* swapChain, SharedState* state) {
     if (!state->visible) return;
-
-    // A resize released the buffers and their descriptor heap; rebuild them
-    // against the new ones before drawing.
-    if (!rtvHeap_ && !AcquireBackBuffers(swapChain)) return;
 
     if (!EnsureFences(state)) return;
     if (!EnsureSharedTexture(state)) return;
@@ -362,8 +411,16 @@ void D3D12Renderer::Render(IDXGISwapChain* swapChain, SharedState* state) {
         return;
     }
 
-    const uint32_t index = swapChain3_->GetCurrentBackBufferIndex();
-    if (index >= bufferCount_ || !backBuffers_[index]) return;
+    // GetCurrentBackBufferIndex is on IDXGISwapChain3 and there is no other way
+    // to know which buffer Present is about to use.
+    IDXGISwapChain3* swapChain3 = nullptr;
+    if (FAILED(swapChain->QueryInterface(IID_PPV_ARGS(&swapChain3))) || !swapChain3) {
+        OVERLAY_LOG_ONCE("QI IDXGISwapChain3 failed");
+        return;
+    }
+    const uint32_t index = swapChain3->GetCurrentBackBufferIndex();
+    swapChain3->Release();
+    if (index >= kMaxBuffers) return;
 
     // Never block the game's render thread. If the GPU has not finished with
     // this allocator yet, skip the overlay for one frame instead of waiting.
@@ -371,14 +428,43 @@ void D3D12Renderer::Render(IDXGISwapChain* swapChain, SharedState* state) {
         InterlockedIncrement(reinterpret_cast<volatile LONG*>(&state->mutexTimeoutCount));
         return;
     }
+    if (!allocators_[index] &&
+        FAILED(device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                               IID_PPV_ARGS(&allocators_[index])))) {
+        OVERLAY_LOG_ONCE("CreateCommandAllocator(%u) failed", index);
+        return;
+    }
 
-    if (FAILED(allocators_[index]->Reset())) return;
-    if (FAILED(commandList_->Reset(allocators_[index], pipelineState_))) return;
+    // Borrowed for this frame only; see the class comment.
+    ID3D12Resource* backBuffer = nullptr;
+    if (FAILED(swapChain->GetBuffer(index, IID_PPV_ARGS(&backBuffer))) || !backBuffer) {
+        OVERLAY_LOG_ONCE("GetBuffer(%u) failed", index);
+        return;
+    }
+    const D3D12_RESOURCE_DESC desc = backBuffer->GetDesc();
+    const DXGI_FORMAT format = StripSrgb(desc.Format);
+    if (!EnsurePipelineState(format)) {
+        backBuffer->Release();
+        return;
+    }
+
+    D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtvHeap_->GetCPUDescriptorHandleForHeapStart();
+    rtv.ptr += static_cast<SIZE_T>(index) * rtvSize_;
+    D3D12_RENDER_TARGET_VIEW_DESC rtvDesc{};
+    rtvDesc.Format = format;
+    rtvDesc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+    device_->CreateRenderTargetView(backBuffer, &rtvDesc, rtv);
+
+    if (FAILED(allocators_[index]->Reset()) ||
+        FAILED(commandList_->Reset(allocators_[index], pipelineState_))) {
+        backBuffer->Release();
+        return;
+    }
 
     D3D12_RESOURCE_BARRIER barrier{};
     barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
-    barrier.Transition.pResource = backBuffers_[index];
+    barrier.Transition.pResource = backBuffer;
     barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
     // The game has already transitioned back to PRESENT by the time Present is
     // called, so that is the state we inherit.
@@ -386,11 +472,8 @@ void D3D12Renderer::Render(IDXGISwapChain* swapChain, SharedState* state) {
     barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
     commandList_->ResourceBarrier(1, &barrier);
 
-    D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtvHeap_->GetCPUDescriptorHandleForHeapStart();
-    rtv.ptr += static_cast<SIZE_T>(index) * rtvSize_;
     commandList_->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
 
-    D3D12_RESOURCE_DESC desc = backBuffers_[index]->GetDesc();
     D3D12_VIEWPORT viewport{ 0.0f, 0.0f,
                              static_cast<float>(desc.Width), static_cast<float>(desc.Height),
                              0.0f, 1.0f };
@@ -410,66 +493,77 @@ void D3D12Renderer::Render(IDXGISwapChain* swapChain, SharedState* state) {
     barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
     commandList_->ResourceBarrier(1, &barrier);
 
-    if (FAILED(commandList_->Close())) return;
+    const bool closed = SUCCEEDED(commandList_->Close());
+    if (closed) {
+        ID3D12CommandList* lists[] = { commandList_ };
+        queue_->ExecuteCommandLists(1, lists);
 
-    ID3D12CommandList* lists[] = { commandList_ };
-    queue_->ExecuteCommandLists(1, lists);
+        // Record when this allocator becomes reusable. Signalling on the game's
+        // queue costs it nothing measurable and needs no CPU wait.
+        fenceValues_[index] = ++fenceCounter_;
+        queue_->Signal(fence_, fenceValues_[index]);
 
-    // Record when this allocator becomes reusable. Signalling on the game's
-    // queue costs it nothing measurable and needs no CPU wait.
-    fenceValues_[index] = ++fenceCounter_;
-    queue_->Signal(fence_, fenceValues_[index]);
-
-    // Tell the host the GPU has finished reading this frame, so it knows the
-    // texture is free to overwrite.
-    if (ready != lastConsumedValue_) {
-        lastConsumedValue_ = ready;
-        queue_->Signal(consumeFence_, ready);
-    }
-
-    InterlockedIncrement(reinterpret_cast<volatile LONG*>(&state->drawCount));
-}
-
-void D3D12Renderer::OnResizeBuffers() {
-    // Our references would make ResizeBuffers fail, and any in-flight work
-    // against the old buffers must be allowed to finish first.
-    if (fence_ && fenceCounter_ > 0) {
-        if (fence_->GetCompletedValue() < fenceCounter_) {
-            HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-            if (event) {
-                if (SUCCEEDED(fence_->SetEventOnCompletion(fenceCounter_, event))) {
-                    WaitForSingleObject(event, 1000);
-                }
-                CloseHandle(event);
-            }
+        // Tell the host the GPU has finished reading this frame, so it knows the
+        // texture is free to overwrite.
+        if (ready != lastConsumedValue_) {
+            lastConsumedValue_ = ready;
+            queue_->Signal(consumeFence_, ready);
         }
     }
 
-    ReleaseBackBuffers();
-    SafeRelease(rtvHeap_);
-    for (auto& value : fenceValues_) value = 0;
+    // The swapchain keeps the buffer alive while it is in use; the GPU work just
+    // submitted precedes Present on the same queue, and a game must drain its
+    // queue before releasing or resizing the swapchain.
+    backBuffer->Release();
+
+    if (closed) InterlockedIncrement(reinterpret_cast<volatile LONG*>(&state->drawCount));
 }
 
-void D3D12Renderer::ReleaseBackBuffers() {
-    for (auto& buffer : backBuffers_) SafeRelease(buffer);
+void D3D12Renderer::WaitForIdle() {
+    if (!fence_ || fenceCounter_ == 0) return;
+    if (fence_->GetCompletedValue() >= fenceCounter_) return;
+
+    HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!event) return;
+    if (SUCCEEDED(fence_->SetEventOnCompletion(fenceCounter_, event))) {
+        WaitForSingleObject(event, 1000);
+    }
+    CloseHandle(event);
+}
+
+void D3D12Renderer::OnResizeBuffers() {
+    // Nothing of the swapchain's is held, so there is nothing to release. Our
+    // in-flight work must still finish before its buffers go away, and the
+    // allocators' recorded fence values stay valid across the resize.
+    WaitForIdle();
 }
 
 void D3D12Renderer::Shutdown() {
-    OnResizeBuffers();
+    WaitForIdle();
 
     ReleaseSharedTexture();
     SafeRelease(produceFence_);
     SafeRelease(consumeFence_);
     for (auto& allocator : allocators_) SafeRelease(allocator);
+    for (auto& value : fenceValues_) value = 0;
     SafeRelease(commandList_);
     SafeRelease(fence_);
+    fenceCounter_ = 0;
     SafeRelease(pipelineState_);
+    pipelineFormat_ = DXGI_FORMAT_UNKNOWN;
+    SafeRelease(vsBlob_);
+    SafeRelease(psBlob_);
     SafeRelease(rootSignature_);
     SafeRelease(rtvHeap_);
-    SafeRelease(swapChain3_);
     SafeRelease(queue_);
     SafeRelease(device_);
+    boundSwapChain_ = nullptr;
+    scannedSwapChain_ = nullptr;
+    scannedCandidates_ = -1;
+    openedProduceHandle_ = 0;
+    lastConsumedValue_ = 0;
     initialized_ = false;
+    pipelineFailed_ = false;
 }
 
 } // namespace overlay

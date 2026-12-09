@@ -1,5 +1,6 @@
 using System;
 using System.Runtime.InteropServices;
+using System.Threading;
 using Vortice.Direct3D;
 using Vortice.Direct3D11;
 using Vortice.DXGI;
@@ -44,12 +45,18 @@ internal sealed unsafe class SharedTextureProducer : IFrameProducer
     // the texture at once" guarantee is rebuilt from two shared fences.
     private readonly bool _useFenceSync;
 
-    // --- D3D10 path -------------------------------------------------------
-    // D3D10 predates NT-handle sharing and cannot open the D3D11.1 texture the
-    // other keyed-mutex backends use. It gets a *legacy* (GetSharedHandle)
-    // keyed-mutex texture instead: same keyed-mutex handshake, but the handle
-    // is a machine-global value that needs no per-process duplication.
-    private readonly bool _useLegacyShare;
+    // --- Legacy path (D3D10, and D3D11 games on a DXGI 1.0 factory) --------
+    // A device created on an adapter from a DXGI 1.0 factory cannot open any
+    // shared texture that carries a keyed mutex, legacy or NT handle: it fails
+    // with E_INVALIDARG. The D3D10.1 runtime behaves the same way, and so do
+    // D3D11 games of that era (BFBC2's DX11 mode). Such devices get a plain
+    // *legacy* (GetSharedHandle) texture, whose handle is a machine-global value
+    // that needs no per-process duplication, and the two sides take turns by
+    // frame number instead (see shared_state.h). D3D10 starts here; a D3D11
+    // payload asks for it through the shared block when its open fails.
+    private bool _useLegacyShare;
+    private ID3D11Query? _copyDone;
+    private uint _legacyProduced;
     private ID3D11Device5? _device5;
     private ID3D11DeviceContext4? _context4;
     private ID3D11Fence? _produceFence;
@@ -205,18 +212,22 @@ internal sealed unsafe class SharedTextureProducer : IFrameProducer
         // Shared or SharedKeyedMutex, so the D3D12 path takes plain Shared.
         //
         // D3D10 is the exception: it cannot open an NT-handle resource at all,
-        // so it gets a *legacy* keyed-mutex texture (SharedKeyedMutex without
-        // SharedNTHandle), shared through the old GetSharedHandle mechanism.
-        var options = _useLegacyShare
-            ? ResourceOptionFlags.SharedKeyedMutex
+        // nor a legacy one with a keyed mutex, so it gets a plain legacy shared
+        // texture (Shared alone), shared through the old GetSharedHandle mechanism.
+        var options = _useLegacyShare ? ResourceOptionFlags.Shared
             : ResourceOptionFlags.SharedNTHandle
               | (_useFenceSync ? ResourceOptionFlags.Shared
                                : ResourceOptionFlags.SharedKeyedMutex);
 
+        //
+        // RenderTarget is bound as well as ShaderResource even though nothing
+        // renders into it: surfaces shared with older runtimes (D3D10, and
+        // downlevel D3D11 devices) are only openable as RT+SRV 2D textures, and
+        // OpenSharedResource rejects anything else with E_INVALIDARG.
         var sharedDesc = new Texture2DDescription(
             Format.B8G8R8A8_UNorm, (uint)width, (uint)height,
             arraySize: 1, mipLevels: 1,
-            BindFlags.ShaderResource,
+            BindFlags.ShaderResource | BindFlags.RenderTarget,
             ResourceUsage.Default,
             CpuAccessFlags.None,
             sampleCount: 1, sampleQuality: 0,
@@ -250,8 +261,7 @@ internal sealed unsafe class SharedTextureProducer : IFrameProducer
             using var resource = _shared.QueryInterface<IDXGIResource>();
             IntPtr legacyHandle = resource.SharedHandle;
 
-            _mutex = _shared.QueryInterface<IDXGIKeyedMutex>();
-            _mutexPtr = _mutex.NativePointer;
+            _copyDone ??= _device.CreateQuery(new QueryDescription(QueryType.Event));
 
             _state.PublishTexture((ulong)legacyHandle, (uint)width, (uint)height);
             Log($"[producer] legacy shared texture {width}x{height}, handle 0x{legacyHandle:X}");
@@ -317,6 +327,18 @@ internal sealed unsafe class SharedTextureProducer : IFrameProducer
             return true;
         }
 
+        if (!_useLegacyShare && _state.LegacyTextureRequested)
+        {
+            Log("[producer] payload cannot open the keyed-mutex texture; switching to a legacy shared texture");
+            _useLegacyShare = true;
+            int width = Width, height = Height;
+            ReleaseTextures();
+            Width = Height = 0;
+            EnsureSize(width, height);
+        }
+
+        if (_useLegacyShare) return TryPublishLegacyFrame(source, sourceRowBytes);
+
         if (_mutexPtr == IntPtr.Zero) return false;
 
         // Zero timeout throughout: the producer must never block, so a busy
@@ -347,6 +369,41 @@ internal sealed unsafe class SharedTextureProducer : IFrameProducer
             ReleaseSync(_mutexPtr, KeyPayloadAcquire);
         }
 
+        _state.AdvanceFrame();
+        return true;
+    }
+
+    /// <summary>
+    /// The D3D10 handshake. The payload is still copying the previous frame
+    /// until it reports that frame number back, so the texture is only
+    /// rewritten after that. The new frame number is published only once our
+    /// copy has finished on the GPU, so the payload never reads a half-written
+    /// texture.
+    /// </summary>
+    private bool TryPublishLegacyFrame(IntPtr source, int sourceRowBytes)
+    {
+        if (_state.LegacyConsumedFrame != _legacyProduced) return false;
+
+        UploadAndCopy(source, sourceRowBytes);
+        _context.End(_copyDone!);
+        _context.Flush();
+
+        // This waits on the host's own small copy, never on the game. The
+        // payload cannot take the frame until it is complete, so waiting here
+        // is what lets it read without a lock.
+        var timer = System.Diagnostics.Stopwatch.StartNew();
+        while (!_context.IsDataAvailable(_copyDone!, AsyncGetDataFlags.None))
+        {
+            if (timer.ElapsedMilliseconds > 250)
+            {
+                Log("[producer] D3D10 frame copy did not complete in 250 ms; dropping it");
+                return false;
+            }
+            Thread.Yield();
+        }
+
+        _legacyProduced++;
+        _state.ProduceFenceValue = _legacyProduced;
         _state.AdvanceFrame();
         return true;
     }
@@ -436,6 +493,7 @@ internal sealed unsafe class SharedTextureProducer : IFrameProducer
     {
         ReleaseTextures();
 
+        _copyDone?.Dispose();
         _consumeFence?.Dispose();
         _produceFence?.Dispose();
         if (_produceFenceLocalHandle != IntPtr.Zero) CloseHandle(_produceFenceLocalHandle);

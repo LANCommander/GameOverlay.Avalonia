@@ -16,6 +16,9 @@ namespace GameOverlay.Avalonia;
 /// </remarks>
 internal sealed class OverlaySession : IDisposable
 {
+    /// <summary>How long a suspended game is held for the payload's hooks to go live.</summary>
+    private static readonly TimeSpan HookInstallTimeout = TimeSpan.FromSeconds(5);
+
     private readonly IProcessInjector _game;
     private readonly OverlaySharedState _state;
     private readonly string _payloadPath;
@@ -129,9 +132,31 @@ internal sealed class OverlaySession : IDisposable
         _state.Visible = true;
 
         _game.InjectPayload(_payloadPath);
-        afterInject?.Invoke();
 
         var deadline = Stopwatch.StartNew();
+
+        if (afterInject is not null)
+        {
+            // The payload installs its hooks on a thread of its own after the
+            // DLL has loaded, so InjectPayload returns before they are live.
+            // Resuming a suspended game now would race them, and the hooks that
+            // catch device creation (D3D8, D3D9) lose: the game creates its
+            // device in its first moments. Wait for the payload to report its
+            // hooks, but never long - a game left suspended is worse than one
+            // without an overlay.
+            var hooksDeadline = Stopwatch.StartNew();
+            while (!(_state.DllAbiVersion == OverlaySharedState.AbiVersion && _state.DllAttached) &&
+                   hooksDeadline.Elapsed < HookInstallTimeout)
+            {
+                Thread.Sleep(1);
+            }
+
+            if (!_state.DllAttached)
+                Log($"[session] payload hooks not live after {HookInstallTimeout.TotalSeconds:0}s; resuming the game anyway");
+
+            afterInject();
+        }
+
         while (deadline.Elapsed < timeout)
         {
             if (!_game.IsAlive)
@@ -141,9 +166,14 @@ internal sealed class OverlaySession : IDisposable
             // are talking to a compatible payload, DllAttached proves the hooks
             // are live, and a non-zero size proves Present has run at least once
             // so the swapchain details are real.
+            // The API as well: it picks the transport, and the choice cannot be
+            // undone. A size seen before the API (the payload writes plain
+            // fields, in no guaranteed order) would otherwise get the GPU
+            // texture transport, which a D3D8/D3D9 game cannot open.
             if (_state.DllAbiVersion == OverlaySharedState.AbiVersion &&
                 _state.DllAttached &&
-                _state.GameWidth > 0 && _state.GameHeight > 0)
+                _state.GameWidth > 0 && _state.GameHeight > 0 &&
+                _state.GraphicsApi != GameGraphicsApi.Unknown)
             {
                 Log($"[session] payload ready: {_state.GameWidth}x{_state.GameHeight}, " +
                     $"api={_state.GraphicsApi}, " +

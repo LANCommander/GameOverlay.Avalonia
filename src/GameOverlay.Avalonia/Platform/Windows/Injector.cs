@@ -32,6 +32,11 @@ internal sealed partial class GameProcess : IProcessInjector
     private const uint INFINITE = 0xFFFFFFFF;
 
     private const uint CREATE_SUSPENDED = 0x00000004;
+    private const uint THREAD_SUSPEND_RESUME = 0x0002;
+    private const uint THREAD_GET_CONTEXT = 0x0008;
+    private const uint THREAD_QUERY_INFORMATION = 0x0040;
+    private const uint PAGE_EXECUTE_READWRITE = 0x40;
+    private const uint TH32CS_SNAPTHREAD = 0x00000004;
 
     private readonly IntPtr _handle;
     private readonly Action<string>? _log;
@@ -174,6 +179,10 @@ internal sealed partial class GameProcess : IProcessInjector
             if (!WriteProcessMemory(_handle, remoteBuffer, pathBytes, (nuint)pathBytes.Length, out _))
                 throw new Win32Exception(Marshal.GetLastWin32Error(), "WriteProcessMemory failed");
 
+            // A 32-bit game created suspended has no WoW64 kernel32 mapped yet, so LoadLibraryW is
+            // not addressable and CreateRemoteThread has nothing to call. Prime WoW64 first.
+            EnsureWoW64Initialized();
+
             IntPtr loadLibrary = ResolveRemoteLoadLibraryW();
 
             IntPtr thread = CreateRemoteThread(_handle, IntPtr.Zero, 0, loadLibrary,
@@ -241,6 +250,197 @@ internal sealed partial class GameProcess : IProcessInjector
             Environment.GetFolderPath(Environment.SpecialFolder.SystemX86), "kernel32.dll");
         uint rva = PeExports.GetExportRva(kernel32Path, "LoadLibraryW");
         return remoteKernel32 + (nint)rva;
+    }
+
+    /// <summary>
+    /// Ensures a 32-bit (WoW64) target has initialised far enough to inject into. A game created
+    /// suspended has only 64-bit ntdll mapped; the WoW64 layer — and the 32-bit kernel32 that hosts
+    /// <c>LoadLibraryW</c> — is only mapped once the primary thread runs.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The thread has to run the loader, but must not run any of the game: D3D8 and D3D9 are caught at
+    /// device creation, which a game reaches within moments of starting, well before the injection
+    /// round trip completes. Nor can it simply be suspended again partway: <c>LoadLibraryW</c> on the
+    /// remote thread needs the loader lock, which the primary thread holds while the loader runs.
+    /// </para>
+    /// <para>
+    /// So it is run to the executable's entry point and no further. The entry point is patched with
+    /// a two-byte spin (<c>jmp $</c>) and the thread resumed. The loader finishes (releasing its
+    /// lock, with kernel32 mapped) and the thread then spins on the patch without having executed
+    /// any of the game. It is suspended there, the original bytes are put back, and it is left at
+    /// the suspend count it had: whoever owns the launch resumes it after the payload's hooks are
+    /// live, exactly as for a 64-bit game. A TLS callback does run, as part of the loader.
+    /// </para>
+    /// <para>No-op for same-bitness targets and for any target already running (kernel32 present).</para>
+    /// </remarks>
+    private void EnsureWoW64Initialized()
+    {
+        if (!_is32Bit || FindRemoteModuleByLeafName("kernel32.dll") != IntPtr.Zero)
+            return;
+
+        bool ownThread = _mainThread == IntPtr.Zero;
+        IntPtr thread = ownThread ? OpenPrimaryThread() : _mainThread;
+        if (thread == IntPtr.Zero)
+            return; // Can't resume it; ResolveRemoteLoadLibraryW will surface the WoW64-not-ready error.
+
+        try
+        {
+            if (RunToEntryPoint(thread))
+                return;
+
+            // Could not stop it at the entry point. Fall back to letting it run: injection still
+            // works, the overlay may just miss a device created in the game's first moments.
+            Log($"[inject] could not hold 32-bit pid {Pid} at its entry point; letting it run for injection");
+            ResumeThread(thread);
+            var deadline = Stopwatch.StartNew();
+            while (deadline.Elapsed < TimeSpan.FromSeconds(5) && IsAlive &&
+                   FindRemoteModuleByLeafName("kernel32.dll") == IntPtr.Zero)
+            {
+                Thread.Sleep(1);
+            }
+
+            if (!ownThread)
+            {
+                // The thread is running now; ResumeMainThread/Dispose must not resume it again.
+                CloseHandle(_mainThread);
+                _mainThread = IntPtr.Zero;
+            }
+        }
+        finally
+        {
+            if (ownThread) CloseHandle(thread);
+        }
+    }
+
+    /// <summary>
+    /// Runs a suspended 32-bit target's primary thread up to the executable's entry point and leaves it
+    /// suspended there with the original code restored. False if that could not be done, in which case
+    /// the thread is suspended exactly as it was and the image is unmodified.
+    /// </summary>
+    private bool RunToEntryPoint(IntPtr thread)
+    {
+        IntPtr entry = FindRemoteEntryPoint();
+        if (entry == IntPtr.Zero) return false;
+
+        byte[] original = new byte[2];
+        if (!ReadProcessMemory(_handle, entry, original, 2, out _)) return false;
+        if (!VirtualProtectEx(_handle, entry, 2, PAGE_EXECUTE_READWRITE, out uint oldProtect)) return false;
+
+        void Restore()
+        {
+            WriteProcessMemory(_handle, entry, original, 2, out _);
+            VirtualProtectEx(_handle, entry, 2, oldProtect, out _);
+            FlushInstructionCache(_handle, entry, 2);
+        }
+
+        byte[] spin = { 0xEB, 0xFE }; // jmp $
+        if (!WriteProcessMemory(_handle, entry, spin, 2, out _))
+        {
+            VirtualProtectEx(_handle, entry, 2, oldProtect, out _);
+            return false;
+        }
+        FlushInstructionCache(_handle, entry, 2);
+
+        Log($"[inject] 32-bit target pid {Pid} is suspended; running its loader up to the entry point");
+        ResumeThread(thread);
+
+        var deadline = Stopwatch.StartNew();
+        while (deadline.Elapsed < TimeSpan.FromSeconds(10) && IsAlive)
+        {
+            Thread.Sleep(1);
+            if (SuspendThread(thread) == unchecked((uint)-1)) break;
+
+            if (GetWow64Eip(thread) == (uint)entry.ToInt64())
+            {
+                // Suspended at the entry point, having run none of the game. Put the code back; it
+                // resumes from the original first instruction.
+                Restore();
+                Log($"[inject] pid {Pid} held at its entry point after {deadline.ElapsedMilliseconds} ms");
+                return true;
+            }
+            ResumeThread(thread);
+        }
+
+        // Never got there. Suspend it again (back to the count it came in with) and take the patch
+        // out; it is not sitting on the patch, or the loop would have caught it.
+        SuspendThread(thread);
+        Restore();
+        Log($"[inject] pid {Pid} did not reach its entry point within 10 s");
+        return false;
+    }
+
+    /// <summary>The target executable's entry point, from its in-memory PE headers.</summary>
+    private IntPtr FindRemoteEntryPoint()
+    {
+        // The 64-bit PEB of a WoW64 process records the same image base as its 32-bit PEB.
+        var info = new PROCESS_BASIC_INFORMATION();
+        if (NtQueryInformationProcess(_handle, 0, ref info, Marshal.SizeOf<PROCESS_BASIC_INFORMATION>(), out _) != 0)
+            return IntPtr.Zero;
+
+        byte[] buffer = new byte[8];
+        // PEB64.ImageBaseAddress sits at 0x10.
+        if (!ReadProcessMemory(_handle, info.PebBaseAddress + 0x10, buffer, 8, out _)) return IntPtr.Zero;
+        var imageBase = (IntPtr)BitConverter.ToInt64(buffer, 0);
+
+        // IMAGE_DOS_HEADER.e_lfanew at 0x3C; IMAGE_NT_HEADERS: Signature (4) + FileHeader (20) +
+        // OptionalHeader, whose AddressOfEntryPoint is at 16.
+        if (!ReadProcessMemory(_handle, imageBase + 0x3C, buffer, 4, out _)) return IntPtr.Zero;
+        int ntHeaders = BitConverter.ToInt32(buffer, 0);
+        if (!ReadProcessMemory(_handle, imageBase + ntHeaders + 4 + 20 + 16, buffer, 4, out _)) return IntPtr.Zero;
+        uint entryRva = BitConverter.ToUInt32(buffer, 0);
+        return entryRva == 0 ? IntPtr.Zero : imageBase + (nint)entryRva;
+    }
+
+    /// <summary>A suspended WoW64 thread's 32-bit instruction pointer, or 0.</summary>
+    private static uint GetWow64Eip(IntPtr thread)
+    {
+        // WOW64_CONTEXT: ContextFlags at 0, Eip at 184; 716 bytes in all.
+        const int size = 716;
+        const uint WOW64_CONTEXT_CONTROL = 0x00010001;
+        IntPtr context = Marshal.AllocHGlobal(size);
+        try
+        {
+            for (int i = 0; i < size; i += 4) Marshal.WriteInt32(context, i, 0);
+            Marshal.WriteInt32(context, 0, unchecked((int)WOW64_CONTEXT_CONTROL));
+            return Wow64GetThreadContext(thread, context) ? (uint)Marshal.ReadInt32(context, 184) : 0;
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(context);
+        }
+    }
+
+    /// <summary>
+    /// Opens the target's primary (and, for a freshly suspended process, only) thread with
+    /// resume rights. Used to prime WoW64 on a suspended 32-bit target this process only holds a
+    /// process handle for (the SDK created it and owns the original thread handle).
+    /// </summary>
+    private IntPtr OpenPrimaryThread()
+    {
+        IntPtr snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if (snapshot == (IntPtr)(-1))
+            return IntPtr.Zero;
+
+        try
+        {
+            var entry = new THREADENTRY32 { dwSize = (uint)Marshal.SizeOf<THREADENTRY32>() };
+            if (!Thread32First(snapshot, ref entry))
+                return IntPtr.Zero;
+
+            do
+            {
+                if (entry.th32OwnerProcessID == (uint)Pid)
+                    return OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION,
+                                      false, entry.th32ThreadID);
+            } while (Thread32Next(snapshot, ref entry));
+        }
+        finally
+        {
+            CloseHandle(snapshot);
+        }
+
+        return IntPtr.Zero;
     }
 
     /// <summary>
@@ -439,6 +639,67 @@ internal sealed partial class GameProcess : IProcessInjector
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern uint ResumeThread(IntPtr thread);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern uint SuspendThread(IntPtr thread);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool Wow64GetThreadContext(IntPtr thread, IntPtr context);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool ReadProcessMemory(IntPtr process, IntPtr address, [Out] byte[] buffer,
+                                                 nuint size, out nuint read);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool VirtualProtectEx(IntPtr process, IntPtr address, nuint size,
+                                                uint newProtect, out uint oldProtect);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool FlushInstructionCache(IntPtr process, IntPtr address, nuint size);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PROCESS_BASIC_INFORMATION
+    {
+        public IntPtr ExitStatus;
+        public IntPtr PebBaseAddress;
+        public IntPtr AffinityMask;
+        public IntPtr BasePriority;
+        public IntPtr UniqueProcessId;
+        public IntPtr InheritedFromUniqueProcessId;
+    }
+
+    [DllImport("ntdll.dll")]
+    private static extern int NtQueryInformationProcess(IntPtr process, int infoClass,
+                                                        ref PROCESS_BASIC_INFORMATION info,
+                                                        int size, out int returnLength);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct THREADENTRY32
+    {
+        public uint dwSize;
+        public uint cntUsage;
+        public uint th32ThreadID;
+        public uint th32OwnerProcessID;
+        public int tpBasePri;
+        public int tpDeltaPri;
+        public uint dwFlags;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr CreateToolhelp32Snapshot(uint flags, uint processId);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool Thread32First(IntPtr snapshot, ref THREADENTRY32 entry);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool Thread32Next(IntPtr snapshot, ref THREADENTRY32 entry);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr OpenThread(uint access, [MarshalAs(UnmanagedType.Bool)] bool inherit, uint threadId);
 
     // --- P/Invoke ----------------------------------------------------------
 

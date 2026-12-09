@@ -27,7 +27,10 @@ namespace overlay {
 //   4 - added D3D10 (legacy-shared keyed-mutex texture transport)
 //   5 - added D3D9 (CPU shared-memory frame transport)
 //   6 - added D3D8 (shares the D3D9 CPU shared-memory frame transport)
-constexpr uint32_t kAbiVersion = 6;
+//   7 - D3D10 moved off the keyed mutex to a plain legacy-shared texture with a
+//       frame-number handshake (legacyConsumedFrame); D3D11 can ask for the
+//       same (legacyTextureRequested)
+constexpr uint32_t kAbiVersion = 7;
 
 enum : uint32_t {
     kGraphicsApiUnknown = 0,
@@ -41,8 +44,11 @@ enum : uint32_t {
     // See cpuFrameGeneration / cpuFrameSeq and FormatFrameMappingName below.
     kGraphicsApiD3D9 = 9,
     // D3D10 predates NT-handle sharing, so it cannot open the D3D11.1 shared
-    // texture the other APIs use. The host gives it a *legacy* (GetSharedHandle)
-    // keyed-mutex texture instead; the acquire/release handshake is identical.
+    // texture the other APIs use. Nor can it open a legacy texture that carries a
+    // keyed mutex: like any device on a DXGI 1.0 factory, OpenSharedResource
+    // returns E_INVALIDARG for one. The host gives it a plain legacy
+    // (GetSharedHandle) texture and the two sides take turns by frame number;
+    // see legacyConsumedFrame below.
     kGraphicsApiD3D10 = 10,
     kGraphicsApiD3D11 = 11,
     kGraphicsApiD3D12 = 12,
@@ -125,7 +131,28 @@ struct SharedState {
     //                       the game" guarantee.
     uint32_t cpuFrameGeneration;    // host writes
     uint32_t cpuFrameSeq;           // host writes
-    uint32_t reserved[2];
+
+    // --- legacy-texture handshake (D3D10, and D3D11 after a request) ----
+    // The texture has no keyed mutex, so the two sides take turns by frame
+    // number, without either ever waiting:
+    //
+    //   produceFenceValue    host writes once its copy into the texture has
+    //                        finished on the GPU (it checks with an event query)
+    //   legacyConsumedFrame  payload writes once its own copy out of the texture
+    //                        has finished on the GPU (likewise)
+    //
+    // The host writes the texture only while legacyConsumedFrame equals the
+    // frame it last produced, and the payload reads it only after a new frame
+    // has been produced.
+    uint32_t legacyConsumedFrame;   // payload writes
+
+    // Payload writes 1 when the game's D3D11 device refuses the keyed-mutex
+    // texture. A device created on an adapter from a DXGI 1.0 factory cannot
+    // open any keyed-mutex shared texture (E_INVALIDARG); Battlefield: Bad
+    // Company 2's DX11 mode is one. The host then republishes the texture the
+    // D3D10 way - plain legacy, frame-number handshake - which D3D11 opens with
+    // OpenSharedResource.
+    uint32_t legacyTextureRequested;
 };
 #pragma pack(pop)
 

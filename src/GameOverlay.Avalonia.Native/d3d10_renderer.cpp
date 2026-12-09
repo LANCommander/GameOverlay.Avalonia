@@ -150,7 +150,7 @@ bool D3D10Renderer::EnsureInitialized(IDXGISwapChain* swapChain, SharedState* st
     hr = device->QueryInterface(IID_PPV_ARGS(&device_));
     device->Release();
     if (FAILED(hr) || !device_) {
-        OVERLAY_LOG("ID3D10Device1 unavailable; keyed-mutex shared textures require D3D10.1");
+        OVERLAY_LOG("ID3D10Device1 unavailable; the D3D10 renderer requires the 10.1 runtime");
         pipelineFailed_ = true;
         return false;
     }
@@ -286,13 +286,18 @@ bool D3D10Renderer::OpenSharedTexture(SharedState* state) {
         return false;
     }
 
-    hr = tex->QueryInterface(IID_PPV_ARGS(&sharedMutex_));
-    if (FAILED(hr)) {
-        OVERLAY_LOG_ONCE("shared texture has no IDXGIKeyedMutex: 0x%08lX", static_cast<unsigned long>(hr));
-        tex->Release();
-        return false;
-    }
     sharedTex_ = tex;
+
+    if (!copyDone_) {
+        D3D10_QUERY_DESC qd{};
+        qd.Query = D3D10_QUERY_EVENT;
+        hr = device_->CreateQuery(&qd, &copyDone_);
+        if (FAILED(hr)) {
+            OVERLAY_LOG_ONCE("CreateQuery(EVENT) failed: 0x%08lX", static_cast<unsigned long>(hr));
+            ReleaseSharedTexture();
+            return false;
+        }
+    }
 
     D3D10_TEXTURE2D_DESC desc{};
     sharedTex_->GetDesc(&desc);
@@ -368,29 +373,47 @@ bool D3D10Renderer::EnsureRenderTarget(IDXGISwapChain* swapChain) {
     return true;
 }
 
-void D3D10Renderer::Render(IDXGISwapChain* swapChain, SharedState* state) {
-    if (!OpenSharedTexture(state)) return;
-
-    // Service the mutex even while hidden, for the same reason as D3D11: the
-    // host acquires at key 0 and we release back to 0, so ceasing to consume
-    // would wedge the producer permanently.
-    const bool visible = state->visible != 0;
-    HRESULT hr = sharedMutex_->AcquireSync(1, 0);   // zero timeout: never block the game
-    if (hr == S_OK || hr == static_cast<HRESULT>(WAIT_ABANDONED)) {
-        if (hr == S_OK && visible) {
-            device_->CopyResource(privateTex_, sharedTex_);
-            privateTexHasContent_ = true;
-        } else if (hr != S_OK) {
-            OVERLAY_LOG_ONCE("keyed mutex was abandoned by the host; reclaiming it");
+void D3D10Renderer::ServiceCopy(SharedState* state) {
+    // A copy we issued earlier: report it once the GPU has finished it. No
+    // flush is forced; the game's Present submits the work anyway.
+    if (copyInFlight_ != 0) {
+        BOOL done = FALSE;
+        if (copyDone_->GetData(&done, sizeof(done), D3D10_ASYNC_GETDATA_DONOTFLUSH) != S_OK) {
+            InterlockedIncrement(reinterpret_cast<volatile LONG*>(&state->mutexTimeoutCount));
+            return;
         }
-        sharedMutex_->ReleaseSync(0);
-    } else if (hr == static_cast<HRESULT>(WAIT_TIMEOUT)) {
-        InterlockedIncrement(reinterpret_cast<volatile LONG*>(&state->mutexTimeoutCount));
-    } else {
-        OVERLAY_LOG_ONCE("AcquireSync failed: 0x%08lX", static_cast<unsigned long>(hr));
+        InterlockedExchange(reinterpret_cast<volatile LONG*>(&state->legacyConsumedFrame),
+                            static_cast<LONG>(copyInFlight_));
+        copyInFlight_ = 0;
+    }
+
+    const uint32_t produced = static_cast<uint32_t>(state->produceFenceValue);
+    if (produced == 0 || produced == lastTakenFrame_) return;
+    lastTakenFrame_ = produced;
+
+    // Take the new frame even while hidden: the host waits for it to be
+    // reported before it writes the texture again. Hidden, there is nothing to
+    // copy, so it is reported straight away.
+    if (state->visible == 0) {
+        InterlockedExchange(reinterpret_cast<volatile LONG*>(&state->legacyConsumedFrame),
+                            static_cast<LONG>(produced));
         return;
     }
 
+    device_->CopyResource(privateTex_, sharedTex_);
+    copyDone_->End();
+    copyInFlight_ = produced;
+    // The draw below is ordered after the copy on the same device, so the
+    // private texture can be drawn from at once.
+    privateTexHasContent_ = true;
+}
+
+void D3D10Renderer::Render(IDXGISwapChain* swapChain, SharedState* state) {
+    if (!OpenSharedTexture(state)) return;
+
+    ServiceCopy(state);
+
+    const bool visible = state->visible != 0;
     if (!visible || !privateTexHasContent_) {
         OVERLAY_LOG_ONCE("not drawing: visible=%u hasContent=%u",
                          state->visible, privateTexHasContent_ ? 1u : 0u);
@@ -445,7 +468,6 @@ void D3D10Renderer::OnResizeBuffers() {
 void D3D10Renderer::ReleaseSharedTexture() {
     SafeRelease(privateSrv_);
     SafeRelease(privateTex_);
-    SafeRelease(sharedMutex_);
     SafeRelease(sharedTex_);
     openedHandle_ = 0;
     openedTexWidth_ = 0;
@@ -463,6 +485,9 @@ void D3D10Renderer::Shutdown() {
     SafeRelease(sampler_);
     SafeRelease(ps_);
     SafeRelease(vs_);
+    SafeRelease(copyDone_);
+    copyInFlight_ = 0;
+    lastTakenFrame_ = 0;
     SafeRelease(device_);
     initialized_ = false;
 }
