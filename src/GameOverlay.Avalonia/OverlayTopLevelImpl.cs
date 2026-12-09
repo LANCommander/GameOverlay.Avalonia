@@ -139,6 +139,7 @@ internal sealed unsafe class SharedTextureFramebufferSurface : IFramebufferPlatf
             [
                 CreateFrame(width, height, generation),
                 CreateFrame(width, height, generation),
+                CreateFrame(width, height, generation),
             ];
 
             // Anything produced at the old size is now meaningless.
@@ -159,7 +160,11 @@ internal sealed unsafe class SharedTextureFramebufferSurface : IFramebufferPlatf
 
     public IFramebufferRenderTarget CreateFramebufferRenderTarget() => new RenderTarget(this);
 
-    /// <summary>Picks a buffer to render into, avoiding the one being uploaded.</summary>
+    /// <summary>
+    /// Picks a buffer to render into. Never the one being uploaded, and never
+    /// the finished frame waiting to be uploaded: <see cref="TryBeginRead"/>
+    /// would hand that to the session while Skia is still drawing into it.
+    /// </summary>
     private Frame? AcquireForRender()
     {
         lock (_sync)
@@ -167,7 +172,16 @@ internal sealed unsafe class SharedTextureFramebufferSurface : IFramebufferPlatf
             if (_disposed || _pool.Length == 0) return null;
             foreach (Frame frame in _pool)
             {
-                if (!ReferenceEquals(frame, _reading)) return frame;
+                if (!ReferenceEquals(frame, _reading) && !ReferenceEquals(frame, _ready)) return frame;
+            }
+
+            // No free buffer (only possible if the pool were smaller): take the
+            // waiting frame back so it can't be uploaded mid-render. The frame
+            // about to be drawn supersedes it anyway.
+            if (_ready is { } waiting)
+            {
+                _ready = null;
+                return waiting;
             }
             return null;
         }
