@@ -75,6 +75,10 @@
     <_GameOverlayNativeSo>$(_GameOverlayRepoDir)\build-linux\bin\GameOverlay.Native.so</_GameOverlayNativeSo>
     <_GameOverlayVkLayerSo>$(_GameOverlayRepoDir)\build-linux\bin\libVkLayer_gameoverlay.so</_GameOverlayVkLayerSo>
     <_GameOverlayVkLayerJson>$(_GameOverlayRepoDir)\build-linux\bin\VkLayer_gameoverlay.json</_GameOverlayVkLayerJson>
+    <!-- 32-bit (i686) Linux payload + layer for 32-bit games; optional (needs a multilib toolchain). -->
+    <_GameOverlayNativeSoX86>$(_GameOverlayRepoDir)\build-linux-x86\bin\GameOverlay.Native.so</_GameOverlayNativeSoX86>
+    <_GameOverlayVkLayerSoX86>$(_GameOverlayRepoDir)\build-linux-x86\bin\libVkLayer_gameoverlay.so</_GameOverlayVkLayerSoX86>
+    <_GameOverlayVkLayerJsonX86>$(_GameOverlayRepoDir)\build-linux-x86\bin\VkLayer_gameoverlay.json</_GameOverlayVkLayerJsonX86>
     <!-- Dynamically-added None items copy to output reliably but do not pack
          reliably (NuGet content collection doesn't depend on AssignTargetPaths).
          Pack the native assets through the supported per-TFM content hook. -->
@@ -165,7 +169,7 @@
           Condition="'$(TargetFramework)' == 'net10.0' and '$(OS)' != 'Windows_NT'"
           DependsOnTargets="_ProbeGameOverlayCMake"
           Inputs="@(_GameOverlayNativeSource)"
-          Outputs="$(_GameOverlayNativeSo);$(_GameOverlayVkLayerSo)"
+          Outputs="$(_GameOverlayNativeSo);$(_GameOverlayVkLayerSo);$(_GameOverlayNativeSoX86);$(_GameOverlayVkLayerSoX86)"
           BeforeTargets="AssignTargetPaths">
     <PropertyGroup>
       <_GameOverlayCMakeConfig>$(Configuration)</_GameOverlayCMakeConfig>
@@ -177,6 +181,20 @@
           Command="cmake -S &quot;$(_GameOverlayRepoDir)&quot; -B &quot;$(_GameOverlayRepoDir)/build-linux&quot; -DCMAKE_BUILD_TYPE=$(_GameOverlayCMakeConfig)" />
     <Exec Condition="'$(_GameOverlayHasCMake)' == 'true'"
           Command="cmake --build &quot;$(_GameOverlayRepoDir)/build-linux&quot; --target GameOverlay.Native VkLayer_gameoverlay" />
+    <!-- i686 payload + layer into build-linux-x86 for 32-bit games (Proton runs most of them as 32-bit
+         Linux processes). Optional: without a -m32 toolchain this warns and the build carries on, and
+         32-bit games simply get no overlay. -->
+    <Exec Condition="'$(_GameOverlayHasCMake)' == 'true'"
+          Command="echo 'int main(){return 0;}' | g++ -m32 -x c++ - -o /dev/null -lX11"
+          IgnoreExitCode="true" StandardOutputImportance="low" StandardErrorImportance="low">
+      <Output TaskParameter="ExitCode" PropertyName="_GameOverlayM32ExitCode" />
+    </Exec>
+    <Warning Condition="'$(_GameOverlayHasCMake)' == 'true' and '$(_GameOverlayM32ExitCode)' != '0'"
+             Text="No 32-bit (-m32) toolchain/X11 found; skipping the i686 GameOverlay payload. 32-bit games will run without the overlay." />
+    <Exec Condition="'$(_GameOverlayHasCMake)' == 'true' and '$(_GameOverlayM32ExitCode)' == '0' and !Exists('$(_GameOverlayRepoDir)/build-linux-x86/CMakeCache.txt')"
+          Command="cmake -S &quot;$(_GameOverlayRepoDir)&quot; -B &quot;$(_GameOverlayRepoDir)/build-linux-x86&quot; -DCMAKE_BUILD_TYPE=$(_GameOverlayCMakeConfig) -DCMAKE_C_FLAGS=-m32 -DCMAKE_CXX_FLAGS=-m32 -DCMAKE_SHARED_LINKER_FLAGS=-m32 -DCMAKE_EXE_LINKER_FLAGS=-m32" />
+    <Exec Condition="'$(_GameOverlayHasCMake)' == 'true' and '$(_GameOverlayM32ExitCode)' == '0'"
+          Command="cmake --build &quot;$(_GameOverlayRepoDir)/build-linux-x86&quot; --target GameOverlay.Native VkLayer_gameoverlay" />
   </Target>
 
   <!-- Stage the freshly-built payload as copy-to-output items. Added inside a
@@ -210,6 +228,18 @@
             Condition="Exists('$(_GameOverlayVkLayerJson)')"
             Link="VkLayer_gameoverlay.json"
             CopyToOutputDirectory="PreserveNewest" />
+      <None Include="$(_GameOverlayNativeSoX86)"
+            Condition="Exists('$(_GameOverlayNativeSoX86)')"
+            Link="x86/GameOverlay.Native.so"
+            CopyToOutputDirectory="PreserveNewest" />
+      <None Include="$(_GameOverlayVkLayerSoX86)"
+            Condition="Exists('$(_GameOverlayVkLayerSoX86)')"
+            Link="x86/libVkLayer_gameoverlay.so"
+            CopyToOutputDirectory="PreserveNewest" />
+      <None Include="$(_GameOverlayVkLayerJsonX86)"
+            Condition="Exists('$(_GameOverlayVkLayerJsonX86)')"
+            Link="x86/VkLayer_gameoverlay.json"
+            CopyToOutputDirectory="PreserveNewest" />
     </ItemGroup>
   </Target>
 
@@ -234,6 +264,15 @@
       <TfmSpecificPackageFile Include="$(_GameOverlayVkLayerJson)"
                               Condition="Exists('$(_GameOverlayVkLayerJson)')"
                               PackagePath="runtimes/linux-x64/native/VkLayer_gameoverlay.json" />
+      <TfmSpecificPackageFile Include="$(_GameOverlayNativeSoX86)"
+                              Condition="Exists('$(_GameOverlayNativeSoX86)')"
+                              PackagePath="runtimes/linux-x64/native/x86/GameOverlay.Native.so" />
+      <TfmSpecificPackageFile Include="$(_GameOverlayVkLayerSoX86)"
+                              Condition="Exists('$(_GameOverlayVkLayerSoX86)')"
+                              PackagePath="runtimes/linux-x64/native/x86/libVkLayer_gameoverlay.so" />
+      <TfmSpecificPackageFile Include="$(_GameOverlayVkLayerJsonX86)"
+                              Condition="Exists('$(_GameOverlayVkLayerJsonX86)')"
+                              PackagePath="runtimes/linux-x64/native/x86/VkLayer_gameoverlay.json" />
     </ItemGroup>
   </Target>
 

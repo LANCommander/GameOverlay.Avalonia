@@ -2,6 +2,7 @@
 /build/
 /build-x86/
 /build-linux/
+/build-linux-x86/
 
 # --- .NET build output (per project, at any depth) ---
 bin/

@@ -17,6 +17,10 @@ namespace overlay {
 // XID) and pumping events into the ring. Idempotent.
 void EnterLinuxCapture(uint64_t gameWindow);
 
+// Points an active (or future) grab at the window the game now presents to, for
+// when WINE replaces it. Cheap: safe to call every frame.
+void SetLinuxCaptureWindow(uint64_t gameWindow);
+
 // Releases the grab and stops forwarding. Idempotent.
 void LeaveLinuxCapture();
 

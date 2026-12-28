@@ -103,8 +103,17 @@ if(UNIX AND NOT APPLE)
     # rt for shm; X11 + pthread for the input grab thread shared with the GL path.
     target_link_libraries(VkLayer_gameoverlay PRIVATE rt X11 pthread)
     # Default lib prefix → libVkLayer_gameoverlay.so, matching the manifest.
-    # Copy the manifest next to it so VK_LAYER_PATH=<bin> finds both.
+    # Emit the manifest next to it so VK_LAYER_PATH=<bin> finds both. It records
+    # the library's bitness (library_arch, manifest format 1.2.1) so a 32-bit and
+    # a 64-bit manifest for the same layer can both be on the search path: the
+    # loader skips the one that doesn't match the process. A 32-bit build is a
+    # separate tree configured with -m32 (build.sh: build-linux-x86).
+    if(CMAKE_SIZEOF_VOID_P EQUAL 4)
+        set(GAMEOVERLAY_LAYER_ARCH "32")
+    else()
+        set(GAMEOVERLAY_LAYER_ARCH "64")
+    endif()
     configure_file(
         ${CMAKE_SOURCE_DIR}/tools/linux/VkLayer_gameoverlay.json
-        ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/VkLayer_gameoverlay.json COPYONLY)
+        ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/VkLayer_gameoverlay.json @ONLY)
 endif()

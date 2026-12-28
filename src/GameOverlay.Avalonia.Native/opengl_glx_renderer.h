@@ -66,7 +66,13 @@ private:
 
     uint32_t     texWidth_ = 0;
     uint32_t     texHeight_ = 0;
-    bool         hasContent_ = false;
+    bool         hasContent_ = false;   // staging_ holds a complete frame
+
+    // GL objects belong to the context they were made in. WINE can switch the
+    // game to a new context (a ddraw mode change, say) and destroy the old one,
+    // so Render tracks the current context and rebuilds when it changes.
+    void*        context_ = nullptr;    // GLXContext the objects above live in
+    void ForgetContextObjects();
 };
 
 } // namespace overlay

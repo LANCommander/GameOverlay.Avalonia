@@ -58,6 +58,8 @@ private:
     // Zero-copy path: import the mapped frame buffer directly as a sampled image.
     bool EnsureImportedImage(SharedState* state);
     void ReleaseImportedImage();
+    VkResult AllocateFallback(const VkMemoryRequirements& requirements, VkMemoryPropertyFlags preferred,
+                              VkMemoryPropertyFlags required, VkDeviceMemory* memory, const char* what) const;
     uint32_t FindMemoryType(uint32_t typeBits, VkMemoryPropertyFlags properties) const;
 
     // Optional one-shot capture (OVERLAY_VK_CAPTURE=<ppm>): after compositing on
@@ -120,6 +122,7 @@ private:
     bool functionsLoaded_ = false;
     bool pipelineReady_ = false;
     bool failed_ = false;
+    uint32_t retryAfterPresents_ = 0;   // presents to skip before retrying a refused allocation
     bool hasContent_ = false;
 
     // Capture diagnostic state.

@@ -48,6 +48,19 @@ constexpr GLenum GL_ARRAY_BUFFER_BINDING_ = 0x8894;
 constexpr GLenum GL_ACTIVE_TEXTURE_ = 0x84E0;
 constexpr GLenum GL_CONTEXT_PROFILE_MASK_ = 0x9126;
 constexpr GLint  GL_CONTEXT_CORE_PROFILE_BIT_ = 0x1;
+constexpr GLenum GL_DRAW_FRAMEBUFFER_ = 0x8CA9;
+constexpr GLenum GL_DRAW_FRAMEBUFFER_BINDING_ = 0x8CA6;
+constexpr GLenum GL_PIXEL_UNPACK_BUFFER_ = 0x88EC;
+constexpr GLenum GL_PIXEL_UNPACK_BUFFER_BINDING_ = 0x88EF;
+constexpr GLenum GL_BLEND_SRC_RGB_ = 0x80C9;
+constexpr GLenum GL_BLEND_DST_RGB_ = 0x80C8;
+constexpr GLenum GL_BLEND_SRC_ALPHA_ = 0x80CB;
+constexpr GLenum GL_BLEND_DST_ALPHA_ = 0x80CA;
+constexpr GLenum GL_FRAMEBUFFER_SRGB_ = 0x8DB9;
+constexpr GLenum GL_CLIP_ORIGIN_ = 0x935C;
+constexpr GLenum GL_CLIP_DEPTH_MODE_ = 0x935D;
+constexpr GLenum GL_LOWER_LEFT_ = 0x8CA1;
+constexpr GLenum GL_NEGATIVE_ONE_TO_ONE_ = 0x935E;
 
 struct GLFns {
     GLuint (*CreateShader)(GLenum) = nullptr;
@@ -75,6 +88,9 @@ struct GLFns {
     void (*VertexAttribPointer)(GLuint, GLint, GLenum, GLboolean, GLsizei, const void*) = nullptr;
     void (*EnableVertexAttribArray)(GLuint) = nullptr;
     void (*ActiveTexture)(GLenum) = nullptr;
+    void (*BindFramebuffer)(GLenum, GLuint) = nullptr;
+    void (*BlendFuncSeparate)(GLenum, GLenum, GLenum, GLenum) = nullptr;
+    void (*ClipControl)(GLenum, GLenum) = nullptr;   // GL 4.5 / ARB_clip_control
     bool loaded = false;
 };
 
@@ -113,6 +129,9 @@ bool LoadGLFns() {
     Load(g_gl.VertexAttribPointer, "glVertexAttribPointer");
     Load(g_gl.EnableVertexAttribArray, "glEnableVertexAttribArray");
     Load(g_gl.ActiveTexture, "glActiveTexture");
+    Load(g_gl.BindFramebuffer, "glBindFramebuffer");
+    Load(g_gl.BlendFuncSeparate, "glBlendFuncSeparate");
+    Load(g_gl.ClipControl, "glClipControl");
 
     bool ok = g_gl.CreateShader && g_gl.CreateProgram && g_gl.GenVertexArrays &&
               g_gl.GenBuffers && g_gl.UseProgram && g_gl.VertexAttribPointer;
@@ -149,6 +168,123 @@ GLuint CompileShader(GLenum type, const char* src) {
     }
     return sh;
 }
+
+// Everything Render changes in the game's context, saved before it uploads or
+// draws and put back after, so the game's next frame starts exactly as it left
+// off. Framebuffer state matters most: WINE (Proton's fullscreen scaling, and
+// wined3d) can still have an offscreen framebuffer bound when it presents, and
+// the overlay must go into the window's back buffer, not into that.
+struct GlStateBackup {
+    GLint drawFramebuffer = 0, unpackBuffer = 0, program = 0, vertexArray = 0, arrayBuffer = 0;
+    GLint drawBuffer = 0, activeTexture = 0, texture2d = 0, viewport[4] = {0, 0, 0, 0};
+    GLint blendSrcRgb = 0, blendDstRgb = 0, blendSrcAlpha = 0, blendDstAlpha = 0;
+    GLint unpackAlignment = 4, unpackRowLength = 0, unpackSkipRows = 0, unpackSkipPixels = 0;
+    GLint clipOrigin = GL_LOWER_LEFT_, clipDepthMode = GL_NEGATIVE_ONE_TO_ONE_;
+    GLint polygonMode[2] = {GL_FILL, GL_FILL};
+    GLboolean colorMask[4] = {GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE};
+    GLboolean blend = GL_FALSE, depth = GL_FALSE, scissor = GL_FALSE, cull = GL_FALSE,
+              stencil = GL_FALSE, srgb = GL_FALSE;
+    bool hasFramebuffers = false;
+
+    void Save() {
+        hasFramebuffers = g_gl.BindFramebuffer != nullptr;
+        if (hasFramebuffers) {
+            glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING_, &drawFramebuffer);
+            glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING_, &unpackBuffer);
+        }
+        glGetIntegerv(GL_DRAW_BUFFER, &drawBuffer);
+        // Before anything binds its own: wined3d binds one VAO per context once
+        // and never again, so losing it breaks every later draw the game makes.
+        glGetIntegerv(GL_CURRENT_PROGRAM_, &program);
+        glGetIntegerv(GL_VERTEX_ARRAY_BINDING_, &vertexArray);
+        glGetIntegerv(GL_ARRAY_BUFFER_BINDING_, &arrayBuffer);
+        if (g_gl.ActiveTexture) glGetIntegerv(GL_ACTIVE_TEXTURE_, &activeTexture);
+        if (g_gl.ActiveTexture) g_gl.ActiveTexture(GL_TEXTURE0_);
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &texture2d);
+        glGetIntegerv(GL_VIEWPORT, viewport);
+        glGetIntegerv(GL_BLEND_SRC_RGB_, &blendSrcRgb);
+        glGetIntegerv(GL_BLEND_DST_RGB_, &blendDstRgb);
+        glGetIntegerv(GL_BLEND_SRC_ALPHA_, &blendSrcAlpha);
+        glGetIntegerv(GL_BLEND_DST_ALPHA_, &blendDstAlpha);
+        glGetIntegerv(GL_UNPACK_ALIGNMENT, &unpackAlignment);
+        glGetIntegerv(GL_UNPACK_ROW_LENGTH, &unpackRowLength);
+        glGetIntegerv(GL_UNPACK_SKIP_ROWS, &unpackSkipRows);
+        glGetIntegerv(GL_UNPACK_SKIP_PIXELS, &unpackSkipPixels);
+        glGetBooleanv(GL_COLOR_WRITEMASK, colorMask);
+        // wined3d sets glClipControl(GL_UPPER_LEFT, ...) on its contexts, which
+        // flips window-space Y for everything drawn in them, the overlay included.
+        if (g_gl.ClipControl) {
+            glGetIntegerv(GL_CLIP_ORIGIN_, &clipOrigin);
+            glGetIntegerv(GL_CLIP_DEPTH_MODE_, &clipDepthMode);
+        }
+        glGetIntegerv(GL_POLYGON_MODE, polygonMode);
+        blend = glIsEnabled(GL_BLEND);
+        depth = glIsEnabled(GL_DEPTH_TEST);
+        scissor = glIsEnabled(GL_SCISSOR_TEST);
+        cull = glIsEnabled(GL_CULL_FACE);
+        stencil = glIsEnabled(GL_STENCIL_TEST);
+        srgb = glIsEnabled(GL_FRAMEBUFFER_SRGB_);
+    }
+
+    // Puts the window's back buffer and plain pixel/raster state in place.
+    void PrepareForOverlay(int width, int height) {
+        if (hasFramebuffers) {
+            g_gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER_, 0);
+            g_gl.BindBuffer(GL_PIXEL_UNPACK_BUFFER_, 0);
+        }
+        glDrawBuffer(GL_BACK);
+        glViewport(0, 0, width, height);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+        glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
+        glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        if (g_gl.ClipControl) g_gl.ClipControl(GL_LOWER_LEFT_, GL_NEGATIVE_ONE_TO_ONE_);
+        glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+        glDisable(GL_DEPTH_TEST);
+        glDisable(GL_SCISSOR_TEST);
+        glDisable(GL_CULL_FACE);
+        glDisable(GL_STENCIL_TEST);
+        glDisable(GL_FRAMEBUFFER_SRGB_);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);   // premultiplied
+    }
+
+    void Restore() {
+        auto toggle = [](GLenum cap, GLboolean on) { on ? glEnable(cap) : glDisable(cap); };
+        toggle(GL_BLEND, blend);
+        toggle(GL_DEPTH_TEST, depth);
+        toggle(GL_SCISSOR_TEST, scissor);
+        toggle(GL_CULL_FACE, cull);
+        toggle(GL_STENCIL_TEST, stencil);
+        toggle(GL_FRAMEBUFFER_SRGB_, srgb);
+        if (g_gl.BlendFuncSeparate)
+            g_gl.BlendFuncSeparate(blendSrcRgb, blendDstRgb, blendSrcAlpha, blendDstAlpha);
+        else
+            glBlendFunc(blendSrcRgb, blendDstRgb);
+        glColorMask(colorMask[0], colorMask[1], colorMask[2], colorMask[3]);
+        if (g_gl.ClipControl) g_gl.ClipControl(static_cast<GLenum>(clipOrigin), static_cast<GLenum>(clipDepthMode));
+        // Core profiles only accept GL_FRONT_AND_BACK, so one mode for both faces.
+        glPolygonMode(GL_FRONT_AND_BACK, static_cast<GLenum>(polygonMode[0]));
+        glPixelStorei(GL_UNPACK_ALIGNMENT, unpackAlignment);
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, unpackRowLength);
+        glPixelStorei(GL_UNPACK_SKIP_ROWS, unpackSkipRows);
+        glPixelStorei(GL_UNPACK_SKIP_PIXELS, unpackSkipPixels);
+        glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
+        if (g_gl.ActiveTexture) g_gl.ActiveTexture(GL_TEXTURE0_);
+        glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(texture2d));
+        if (g_gl.ActiveTexture) g_gl.ActiveTexture(static_cast<GLenum>(activeTexture));
+        if (g_gl.BindVertexArray) g_gl.BindVertexArray(static_cast<GLuint>(vertexArray));
+        if (g_gl.BindBuffer) g_gl.BindBuffer(GL_ARRAY_BUFFER_, static_cast<GLuint>(arrayBuffer));
+        if (g_gl.UseProgram) g_gl.UseProgram(static_cast<GLuint>(program));
+        if (hasFramebuffers) {
+            g_gl.BindBuffer(GL_PIXEL_UNPACK_BUFFER_, static_cast<GLuint>(unpackBuffer));
+            g_gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER_, static_cast<GLuint>(drawFramebuffer));
+        }
+        // Restore the draw buffer after the framebuffer: it is per-framebuffer state.
+        glDrawBuffer(static_cast<GLenum>(drawBuffer));
+    }
+};
 
 }  // namespace
 
@@ -285,41 +421,14 @@ bool OpenGLGlxRenderer::EnsureShaderPipeline() {
     return true;
 }
 
-void OpenGLGlxRenderer::DrawShader(int width, int height) {
-    // Save the state we disturb, then restore it, so the game's next frame is
-    // untouched (the core-profile analogue of glPushAttrib).
-    GLint pProg = 0, pVao = 0, pArr = 0, pActive = 0, pTex = 0, vp[4] = {0, 0, 0, 0};
-    glGetIntegerv(GL_CURRENT_PROGRAM_, &pProg);
-    glGetIntegerv(GL_VERTEX_ARRAY_BINDING_, &pVao);
-    glGetIntegerv(GL_ARRAY_BUFFER_BINDING_, &pArr);
-    glGetIntegerv(GL_ACTIVE_TEXTURE_, &pActive);
-    glGetIntegerv(GL_VIEWPORT, vp);
-    GLboolean pBlend = glIsEnabled(GL_BLEND);
-    GLboolean pDepth = glIsEnabled(GL_DEPTH_TEST);
-    g_gl.ActiveTexture(GL_TEXTURE0_);
-    glGetIntegerv(GL_TEXTURE_BINDING_2D, &pTex);
-
-    glViewport(0, 0, width, height);
-    glDisable(GL_DEPTH_TEST);
-    glEnable(GL_BLEND);
-    glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);   // premultiplied
-
+void OpenGLGlxRenderer::DrawShader(int /*width*/, int /*height*/) {
+    // Render's GlStateBackup saves and restores every binding this changes.
     g_gl.UseProgram(program_);
     g_gl.ActiveTexture(GL_TEXTURE0_);
     glBindTexture(GL_TEXTURE_2D, glTexture_);
     if (uTexLocation_ >= 0) g_gl.Uniform1i(uTexLocation_, 0);
     g_gl.BindVertexArray(vao_);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-
-    // Restore.
-    g_gl.BindVertexArray(static_cast<GLuint>(pVao));
-    glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(pTex));
-    g_gl.ActiveTexture(static_cast<GLenum>(pActive));
-    g_gl.BindBuffer(GL_ARRAY_BUFFER_, static_cast<GLuint>(pArr));
-    g_gl.UseProgram(static_cast<GLuint>(pProg));
-    if (!pBlend) glDisable(GL_BLEND);
-    if (pDepth) glEnable(GL_DEPTH_TEST);
-    glViewport(vp[0], vp[1], vp[2], vp[3]);
 }
 
 void OpenGLGlxRenderer::DrawFixedFunction(int width, int height) {
@@ -360,11 +469,22 @@ void OpenGLGlxRenderer::Render(SharedState* state, int width, int height) {
     if (width <= 0 || height <= 0) return;
     if (!state->visible) return;
 
-    if (EnsureFrameMapping(state) && ReadFrame(state)) {
-        UploadTexture();
-        hasContent_ = true;
+    // A different context means the texture, program and VAO names above mean
+    // nothing here (and the old context may be gone): start over in this one
+    // and upload the last frame again from staging.
+    void* context = reinterpret_cast<void*>(glXGetCurrentContext());
+    bool reupload = false;
+    if (context != context_) {
+        if (context_ != nullptr) {
+            OVERLAY_LOG("gl context changed (%p -> %p); rebuilding overlay resources", context_, context);
+            ForgetContextObjects();
+            reupload = hasContent_;
+        }
+        context_ = context;
     }
 
+    bool newFrame = EnsureFrameMapping(state) && ReadFrame(state);
+    if (newFrame) hasContent_ = true;
     if (!hasContent_) {
         OVERLAY_LOG_ONCE("not drawing: visible=%u hasContent=0", state->visible);
         return;
@@ -374,12 +494,21 @@ void OpenGLGlxRenderer::Render(SharedState* state, int width, int height) {
     // fixed-function pipeline, so they take the shader path.
     if (!profileChecked_) {
         profileChecked_ = true;
+        LoadGLFns();   // also gives the state backup glBindFramebuffer and friends
         while (glGetError() != GL_NO_ERROR) { /* drain */ }
         GLint mask = 0;
         glGetIntegerv(GL_CONTEXT_PROFILE_MASK_, &mask);
         bool core = glGetError() == GL_NO_ERROR && (mask & GL_CONTEXT_CORE_PROFILE_BIT_);
         useShader_ = core;
         OVERLAY_LOG("gl draw path: %s", core ? "core (shader)" : "compatibility (fixed-function)");
+    }
+
+    GlStateBackup backup;
+    backup.Save();
+    backup.PrepareForOverlay(width, height);
+
+    if (newFrame || reupload || glTexture_ == 0) {
+        UploadTexture();
     }
 
     bool drew = false;
@@ -391,7 +520,19 @@ void OpenGLGlxRenderer::Render(SharedState* state, int width, int height) {
         DrawFixedFunction(width, height);
     }
 
+    backup.Restore();
     state->drawCount++;
+}
+
+void OpenGLGlxRenderer::ForgetContextObjects() {
+    // Not deleted: they belong to the previous context, which is not current
+    // and may already be destroyed (taking them with it).
+    glTexture_ = 0;
+    program_ = vao_ = vbo_ = 0;
+    uTexLocation_ = -1;
+    shaderReady_ = false;
+    shaderFailed_ = false;
+    profileChecked_ = false;
 }
 
 void OpenGLGlxRenderer::Shutdown() {

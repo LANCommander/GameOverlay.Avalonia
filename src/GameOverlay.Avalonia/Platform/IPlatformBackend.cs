@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 
 namespace GameOverlay.Avalonia;
 
@@ -34,4 +35,18 @@ internal interface IPlatformBackend
     /// the backend adds any OS-specific namespace prefix.
     /// </summary>
     ISharedMemory CreateOrOpenSharedMemory(string logicalName, long size);
+
+    /// <summary>
+    /// Adds to a process environment what a game needs to load the payload at
+    /// start, for platforms that preload it (Linux). False when the platform
+    /// injects instead (Windows) or the payload can't be found.
+    /// </summary>
+    bool ConfigureLaunchEnvironment(IDictionary<string, string?> environment, Action<string>? log) => false;
+
+    /// <summary>
+    /// True when a payload preloaded into <paramref name="pid"/> has gone live
+    /// (started presenting), so <see cref="OpenProcess"/> can attach to it.
+    /// Always false on platforms that inject rather than preload.
+    /// </summary>
+    bool HasPreloadedPayload(int pid) => false;
 }

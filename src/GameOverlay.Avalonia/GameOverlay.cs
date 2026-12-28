@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
@@ -80,6 +81,43 @@ public sealed class GameOverlay : IDisposable
         var game = PlatformServices.OpenProcess(processId, options.DiagnosticLog);
         return new GameOverlay(game, options, afterInject);
     }
+
+    /// <summary>
+    /// For hosts that start the game themselves on a platform where the payload is
+    /// preloaded rather than injected (Linux): adds what the game needs to load the
+    /// overlay at start to the environment it will be launched with - for example
+    /// <see cref="ProcessStartInfo.Environment"/>, before <see cref="Process.Start()"/>.
+    /// Existing values are kept, and the environment survives wrapper launchers
+    /// (umu / Proton, scripts), so the payload ends up in whichever descendant
+    /// renders. Then find that process with <see cref="HasPreloadedPayload"/> and
+    /// attach with <see cref="AttachToProcess(int, GameOverlayOptions?, Action?)"/>.
+    /// </summary>
+    /// <remarks>
+    /// On Linux this sets <c>LD_PRELOAD</c> (x86-64 and i686 payloads) and enables the
+    /// overlay's Vulkan layer, whose manifests it installs in the user's Vulkan
+    /// explicit-layer directory (explicit layers load only when named, so no other
+    /// program is affected). The process must be started without shell execution
+    /// (<see cref="ProcessStartInfo.UseShellExecute"/> false) for the environment to apply.
+    /// </remarks>
+    /// <returns>
+    /// True if the environment was changed; false on platforms that inject instead
+    /// (Windows - use <see cref="Launch"/> or <see cref="AttachToProcess(int, GameOverlayOptions?, Action?)"/>)
+    /// or when the payload can't be found.
+    /// </returns>
+    public static bool ConfigureLaunchEnvironment(IDictionary<string, string?> environment, Action<string>? log = null)
+    {
+        ArgumentNullException.ThrowIfNull(environment);
+        return PlatformServices.ConfigureLaunchEnvironment(environment, log);
+    }
+
+    /// <summary>
+    /// True when the payload preloaded into a process (see
+    /// <see cref="ConfigureLaunchEnvironment"/>) has gone live, which happens once the
+    /// process starts presenting frames. Use it to pick the rendering process out of
+    /// a launched game's process tree (a launcher, Wine helpers and the like never
+    /// qualify) before attaching. Always false on platforms that inject instead.
+    /// </summary>
+    public static bool HasPreloadedPayload(int processId) => PlatformServices.HasPreloadedPayload(processId);
 
     /// <summary>
     /// Attaches to a running game by process name (without <c>.exe</c>). Throws if

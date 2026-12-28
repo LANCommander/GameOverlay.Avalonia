@@ -113,7 +113,9 @@ void LinuxVulkanRenderer::Init(VkInstance instance, VkPhysicalDevice physical, V
 #undef LI
 #undef LD
 
-    vk.GetPhysicalDeviceMemoryProperties(physical_, &memProps_);
+    memProps_ = {};
+    if (vk.GetPhysicalDeviceMemoryProperties) vk.GetPhysicalDeviceMemoryProperties(physical_, &memProps_);
+    if (memProps_.memoryTypeCount == 0) OVERLAY_LOG("vulkan: no memory types reported for the device");
     functionsLoaded_ = vk.CreateGraphicsPipelines != nullptr && vk.QueueSubmit != nullptr;
     if (!functionsLoaded_) OVERLAY_LOG("vulkan: device function load failed");
     importEnabled_ = importEnabled_ && vk.GetMemoryHostPointerPropertiesEXT != nullptr;
@@ -146,6 +148,43 @@ uint32_t LinuxVulkanRenderer::FindMemoryType(uint32_t typeBits, VkMemoryProperty
             return i;
     }
     return UINT32_MAX;
+}
+
+// Allocates memory for a resource, preferring memory with `preferred` flags but
+// taking any type the resource accepts when that one refuses. Under Proton the
+// NVIDIA driver refuses allocations now and then with OUT_OF_DEVICE_MEMORY
+// while VRAM is mostly free (seen with Chivalry under DXVK, in either heap, and
+// not every run); another type, or a later retry, usually succeeds.
+VkResult LinuxVulkanRenderer::AllocateFallback(const VkMemoryRequirements& requirements,
+                                               VkMemoryPropertyFlags preferred, VkMemoryPropertyFlags required,
+                                               VkDeviceMemory* memory, const char* what) const {
+    VkResult last = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    for (int pass = 0; pass < 2; pass++) {
+        const VkMemoryPropertyFlags flags = pass == 0 ? (preferred | required) : required;
+        for (uint32_t i = 0; i < memProps_.memoryTypeCount; i++) {
+            if (!(requirements.memoryTypeBits & (1u << i))) continue;
+            if ((memProps_.memoryTypes[i].propertyFlags & flags) != flags) continue;
+            if (pass == 1 && (memProps_.memoryTypes[i].propertyFlags & preferred) == preferred && preferred != 0)
+                continue;   // already tried in the first pass
+            VkMemoryAllocateInfo ma{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+            ma.allocationSize = requirements.size;
+            ma.memoryTypeIndex = i;
+            last = vk.AllocateMemory(device_, &ma, nullptr, memory);
+            if (last != VK_SUCCESS)
+                OVERLAY_LOG("vulkan: %s: memory type %u (flags 0x%x, heap %u) refused %llu bytes (%d)", what, i,
+                            memProps_.memoryTypes[i].propertyFlags, memProps_.memoryTypes[i].heapIndex,
+                            static_cast<unsigned long long>(requirements.size), last);
+            if (last == VK_SUCCESS) {
+                if (pass == 1)
+                    OVERLAY_LOG("vulkan: %s: preferred memory full; using memory type %u (flags 0x%x)",
+                                what, i, memProps_.memoryTypes[i].propertyFlags);
+                return VK_SUCCESS;
+            }
+        }
+    }
+    OVERLAY_LOG("vulkan: %s: allocating %llu bytes failed (%d)", what,
+                static_cast<unsigned long long>(requirements.size), last);
+    return last;
 }
 
 bool LinuxVulkanRenderer::CreatePipeline() {
@@ -345,14 +384,12 @@ bool LinuxVulkanRenderer::EnsureOverlayImage(uint32_t width, uint32_t height) {
     ii.tiling = VK_IMAGE_TILING_OPTIMAL;
     ii.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    if (vk.CreateImage(device_, &ii, nullptr, &overlayImage_) != VK_SUCCESS) return false;
+    if (VkResult r_ = vk.CreateImage(device_, &ii, nullptr, &overlayImage_); r_ != VK_SUCCESS) { OVERLAY_LOG("vulkan: vk.CreateImage failed (%d)", r_); return false; }
 
     VkMemoryRequirements mr{};
     vk.GetImageMemoryRequirements(device_, overlayImage_, &mr);
-    VkMemoryAllocateInfo ma{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-    ma.allocationSize = mr.size;
-    ma.memoryTypeIndex = FindMemoryType(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    if (vk.AllocateMemory(device_, &ma, nullptr, &overlayMemory_) != VK_SUCCESS) return false;
+    if (AllocateFallback(mr, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &overlayMemory_, "overlay image") != VK_SUCCESS)
+        return false;
     vk.BindImageMemory(device_, overlayImage_, overlayMemory_, 0);
 
     VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
@@ -360,20 +397,18 @@ bool LinuxVulkanRenderer::EnsureOverlayImage(uint32_t width, uint32_t height) {
     vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
     vi.format = VK_FORMAT_B8G8R8A8_UNORM;
     vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    if (vk.CreateImageView(device_, &vi, nullptr, &overlayView_) != VK_SUCCESS) return false;
+    if (VkResult r_ = vk.CreateImageView(device_, &vi, nullptr, &overlayView_); r_ != VK_SUCCESS) { OVERLAY_LOG("vulkan: vk.CreateImageView failed (%d)", r_); return false; }
 
     VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bi.size = bytes;
     bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
     bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    if (vk.CreateBuffer(device_, &bi, nullptr, &staging_) != VK_SUCCESS) return false;
+    if (VkResult r_ = vk.CreateBuffer(device_, &bi, nullptr, &staging_); r_ != VK_SUCCESS) { OVERLAY_LOG("vulkan: vk.CreateBuffer failed (%d)", r_); return false; }
     VkMemoryRequirements bmr{};
     vk.GetBufferMemoryRequirements(device_, staging_, &bmr);
-    VkMemoryAllocateInfo bma{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-    bma.allocationSize = bmr.size;
-    bma.memoryTypeIndex = FindMemoryType(bmr.memoryTypeBits,
-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-    if (vk.AllocateMemory(device_, &bma, nullptr, &stagingMemory_) != VK_SUCCESS) return false;
+    if (AllocateFallback(bmr, 0, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                         &stagingMemory_, "staging buffer") != VK_SUCCESS)
+        return false;
     vk.BindBufferMemory(device_, staging_, stagingMemory_, 0);
     vk.MapMemory(device_, stagingMemory_, 0, bytes, 0, &stagingMapped_);
 
@@ -517,13 +552,22 @@ void LinuxVulkanRenderer::ReleaseImportedImage() {
 VkSemaphore LinuxVulkanRenderer::Render(VkQueue queue, VkSwapchainKHR swapchain, uint32_t imageIndex,
                                         const VkSemaphore* waitSemaphores, uint32_t waitCount,
                                         SharedState* state) {
-    if (failed_ || !functionsLoaded_ || queue_ == VK_NULL_HANDLE) return VK_NULL_HANDLE;
-    if (swapchain != swapchain_) return VK_NULL_HANDLE;
+    if (failed_ || !functionsLoaded_ || queue_ == VK_NULL_HANDLE) {
+        OVERLAY_LOG_ONCE("vulkan: not drawing (failed=%d functions=%d queue=%d)",
+                         failed_ ? 1 : 0, functionsLoaded_ ? 1 : 0, queue_ != VK_NULL_HANDLE ? 1 : 0);
+        return VK_NULL_HANDLE;
+    }
+    if (swapchain != swapchain_) {
+        OVERLAY_LOG_ONCE("vulkan: not drawing: presented swapchain is not the tracked one");
+        return VK_NULL_HANDLE;
+    }
 
     if (!CreatePipeline() || !EnsureSwapchainResources(swapchain)) {
+        OVERLAY_LOG("vulkan: pipeline or swapchain resources failed; overlay disabled");
         failed_ = true;
         return VK_NULL_HANDLE;
     }
+    if (retryAfterPresents_ > 0) { retryAfterPresents_--; return VK_NULL_HANDLE; }
     // The host has not sized the overlay surface yet - wait, don't fail.
     if (state->texWidth == 0 || state->texHeight == 0) return VK_NULL_HANDLE;
     if (imageIndex >= images_.size()) return VK_NULL_HANDLE;
@@ -544,7 +588,12 @@ VkSemaphore LinuxVulkanRenderer::Render(VkQueue queue, VkSwapchainKHR swapchain,
         if (SeqLoad(&state->cpuFrameSeq) >= 2) hasContent_ = true;
     } else {
         if (!EnsureOverlayImage(state->texWidth, state->texHeight)) {
-            failed_ = true;
+            // Not fatal: allocations can be refused transiently (see
+            // AllocateFallback). Drop what was made and try again in ~2 s.
+            ReleaseOverlayImage();
+            texWidth_ = texHeight_ = 0;
+            retryAfterPresents_ = 120;
+            OVERLAY_LOG("vulkan: overlay image %ux%u failed; retrying", state->texWidth, state->texHeight);
             return VK_NULL_HANDLE;
         }
         if (ReadFrameIntoStaging(state)) hasContent_ = true;
@@ -762,8 +811,9 @@ void LinuxVulkanRenderer::Shutdown() {
     if (setLayout_) vk.DestroyDescriptorSetLayout(device_, setLayout_, nullptr);
     if (sampler_) vk.DestroySampler(device_, sampler_, nullptr);
     if (commandPool_) vk.DestroyCommandPool(device_, commandPool_, nullptr);
-    pipeline_ = VK_NULL_HANDLE;
-    pipelineReady_ = false;
+    // Back to a freshly constructed renderer, so Init can bind it to another
+    // device (a game may create and destroy several).
+    *this = LinuxVulkanRenderer{};
 }
 
 } // namespace overlay

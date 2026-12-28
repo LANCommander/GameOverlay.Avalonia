@@ -189,9 +189,12 @@ internal sealed unsafe class OverlaySharedState : IDisposable
     /// create-or-open semantics so it does not matter whether the host or the
     /// injected payload gets here first.
     /// </summary>
+    /// <summary>The control block's logical (prefix-free) shared-memory name for a game process.</summary>
+    public static string StateName(uint gamePid) => $"AvaloniaOverlay.State.{gamePid}";
+
     public static OverlaySharedState CreateOrOpen(uint gamePid)
     {
-        var shm = PlatformServices.CreateOrOpenSharedMemory($"AvaloniaOverlay.State.{gamePid}", BlockSize);
+        var shm = PlatformServices.CreateOrOpenSharedMemory(StateName(gamePid), BlockSize);
         return new OverlaySharedState(shm, gamePid);
     }
 

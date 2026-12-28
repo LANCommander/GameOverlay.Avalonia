@@ -39,4 +39,9 @@ internal static partial class PlatformServices
 
     public static ISharedMemory CreateOrOpenSharedMemory(string logicalName, long size)
         => Backend.CreateOrOpenSharedMemory(logicalName, size);
+
+    public static bool ConfigureLaunchEnvironment(System.Collections.Generic.IDictionary<string, string?> environment, Action<string>? log = null)
+        => Backend.ConfigureLaunchEnvironment(environment, log);
+
+    public static bool HasPreloadedPayload(int pid) => Backend.HasPreloadedPayload(pid);
 }
