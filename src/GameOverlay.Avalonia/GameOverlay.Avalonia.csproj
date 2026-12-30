@@ -183,13 +183,20 @@
           Command="cmake --build &quot;$(_GameOverlayRepoDir)/build-linux&quot; --target GameOverlay.Native VkLayer_gameoverlay" />
     <!-- i686 payload + layer into build-linux-x86 for 32-bit games (Proton runs most of them as 32-bit
          Linux processes). Optional: without a -m32 toolchain this warns and the build carries on, and
-         32-bit games simply get no overlay. -->
-    <Exec Condition="'$(_GameOverlayHasCMake)' == 'true'"
-          Command="echo 'int main(){return 0;}' | g++ -m32 -x c++ - -o /dev/null -lX11"
-          IgnoreExitCode="true" StandardOutputImportance="low" StandardErrorImportance="low">
+         32-bit games simply get no overlay. Only probed on x64 hosts: -m32 does not exist on arm64 g++.
+         The probe's output is discarded and IgnoreStandardErrorWarningFormat is set, because a failing
+         probe prints "g++: error: ..." and MSBuild would otherwise log that as a build error. -->
+    <PropertyGroup>
+      <_GameOverlayM32Applicable Condition="'$([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture)' == 'X64'">true</_GameOverlayM32Applicable>
+      <_GameOverlayM32ExitCode Condition="'$(_GameOverlayM32Applicable)' != 'true'">1</_GameOverlayM32ExitCode>
+    </PropertyGroup>
+    <Exec Condition="'$(_GameOverlayHasCMake)' == 'true' and '$(_GameOverlayM32Applicable)' == 'true'"
+          Command="echo 'int main(){return 0;}' | g++ -m32 -x c++ - -o /dev/null -lX11 &gt;/dev/null 2&gt;&amp;1"
+          IgnoreExitCode="true" IgnoreStandardErrorWarningFormat="true"
+          StandardOutputImportance="low" StandardErrorImportance="low">
       <Output TaskParameter="ExitCode" PropertyName="_GameOverlayM32ExitCode" />
     </Exec>
-    <Warning Condition="'$(_GameOverlayHasCMake)' == 'true' and '$(_GameOverlayM32ExitCode)' != '0'"
+    <Warning Condition="'$(_GameOverlayHasCMake)' == 'true' and '$(_GameOverlayM32Applicable)' == 'true' and '$(_GameOverlayM32ExitCode)' != '0'"
              Text="No 32-bit (-m32) toolchain/X11 found; skipping the i686 GameOverlay payload. 32-bit games will run without the overlay." />
     <Exec Condition="'$(_GameOverlayHasCMake)' == 'true' and '$(_GameOverlayM32ExitCode)' == '0' and !Exists('$(_GameOverlayRepoDir)/build-linux-x86/CMakeCache.txt')"
           Command="cmake -S &quot;$(_GameOverlayRepoDir)&quot; -B &quot;$(_GameOverlayRepoDir)/build-linux-x86&quot; -DCMAKE_BUILD_TYPE=$(_GameOverlayCMakeConfig) -DCMAKE_C_FLAGS=-m32 -DCMAKE_CXX_FLAGS=-m32 -DCMAKE_SHARED_LINKER_FLAGS=-m32 -DCMAKE_EXE_LINKER_FLAGS=-m32" />
