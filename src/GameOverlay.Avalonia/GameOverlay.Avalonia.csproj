@@ -10,12 +10,16 @@
     <Nullable>enable</Nullable>
     <LangVersion>latest</LangVersion>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
-    <!-- The injector, the payload and the game must all agree on bitness. -->
-    <Platforms>x64</Platforms>
-    <PlatformTarget>x64</PlatformTarget>
-    <!-- Only the Windows build is pinned to a RID (it ships the win-x64 native
-         payload). The portable build stays RID-agnostic. -->
-    <RuntimeIdentifier Condition="'$(TargetFramework)' == '$(WindowsTfm)'">win-x64</RuntimeIdentifier>
+    <!-- The injector, the payload and the game must all agree on bitness - that is the native
+         payload's concern. This managed assembly loads into the host app, so it must match the
+         host instead: PlatformTarget is left unset so the SDK infers it from the RID (x64 for
+         win-x64, arm64 for win-arm64, AnyCPU for the RID-agnostic portable build). Pinning it to
+         x64 breaks arm64 hosts (NETSDK1032 at build time, or an assembly that won't load). -->
+    <Platforms>x64;arm64</Platforms>
+    <!-- Only the Windows build is pinned to a RID (it ships the win-x64 native payload), and only
+         by default: a consuming app's own RID (e.g. win-arm64) flows down and takes precedence.
+         The portable build stays RID-agnostic. -->
+    <RuntimeIdentifier Condition="'$(TargetFramework)' == '$(WindowsTfm)' and '$(RuntimeIdentifier)' == ''">win-x64</RuntimeIdentifier>
     <SelfContained>false</SelfContained>
     <RootNamespace>GameOverlay.Avalonia</RootNamespace>
     <AssemblyName>GameOverlay.Avalonia</AssemblyName>
