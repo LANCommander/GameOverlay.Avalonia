@@ -85,6 +85,16 @@
     <TargetsForTfmSpecificContentInPackage>$(TargetsForTfmSpecificContentInPackage);_PackGameOverlayNative</TargetsForTfmSpecificContentInPackage>
   </PropertyGroup>
 
+  <!-- The Linux payload is only built and staged on a Linux host, and only when the consuming app
+       targets Linux. A consumer cross-publishing for another OS from a Linux machine (e.g. osx-arm64
+       on a Linux CI runner) passes GameOverlayTargetRid through its ProjectReference's
+       AdditionalProperties. RuntimeIdentifier itself can't be used: the SDK does not pass it on to
+       RID-agnostic library references like this one. An empty GameOverlayTargetRid means "the host". -->
+  <PropertyGroup>
+    <GameOverlayTargetRid Condition="'$(GameOverlayTargetRid)' == ''">$(RuntimeIdentifier)</GameOverlayTargetRid>
+    <_GameOverlayLinuxNative Condition="$([MSBuild]::IsOSPlatform('Linux')) and ('$(GameOverlayTargetRid)' == '' or $(GameOverlayTargetRid.StartsWith('linux')))">true</_GameOverlayLinuxNative>
+  </PropertyGroup>
+
   <!-- Native sources; used as the incremental-build Inputs so MSBuild (and thus
        the C++ compiler) is skipped when the payload is newer than every source. -->
   <ItemGroup>
@@ -166,7 +176,7 @@
   <!-- Linux: build the .so payload and the Vulkan overlay layer into build-linux/.
        The layer's JSON manifest is emitted next to it at CMake configure time. -->
   <Target Name="BuildGameOverlayNativeLinux"
-          Condition="'$(TargetFramework)' == 'net10.0' and '$(OS)' != 'Windows_NT'"
+          Condition="'$(TargetFramework)' == 'net10.0' and '$(_GameOverlayLinuxNative)' == 'true'"
           DependsOnTargets="_ProbeGameOverlayCMake"
           Inputs="@(_GameOverlayNativeSource)"
           Outputs="$(_GameOverlayNativeSo);$(_GameOverlayVkLayerSo);$(_GameOverlayNativeSoX86);$(_GameOverlayVkLayerSoX86)"
@@ -222,7 +232,7 @@
             Link="x86\GameOverlay.Native.dll"
             CopyToOutputDirectory="PreserveNewest" />
     </ItemGroup>
-    <ItemGroup Condition="'$(TargetFramework)' == 'net10.0'">
+    <ItemGroup Condition="'$(TargetFramework)' == 'net10.0' and '$(_GameOverlayLinuxNative)' == 'true'">
       <None Include="$(_GameOverlayNativeSo)"
             Condition="Exists('$(_GameOverlayNativeSo)')"
             Link="GameOverlay.Native.so"
